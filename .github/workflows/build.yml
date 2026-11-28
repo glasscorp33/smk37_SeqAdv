@@ -39,6 +39,21 @@ jobs:
       - name: Build the Elite firmware
         shell: powershell
         run: ./sdk/Build.ps1 -Model elite -FirmwareOnly -Toolchain (Join-Path $env:RUNNER_TEMP 'smk37-toolchain/unpacked/C$/JL/pi32')
+      # SeqAdv M1.5 removed the stock app. The update and download-mode paths
+      # live in the library (docs/seqadv/M1.5-dedicated.md); fail if the link
+      # ever loses one of their pieces.
+      - name: Check that the firmware update path is linked
+        shell: pwsh
+        run: |
+          $nm = Join-Path $env:RUNNER_TEMP 'smk37-toolchain/unpacked/C$/JL/pi32/bin/llvm-nm.exe'
+          $names = @{}
+          & $nm 'build/elite/sdk.elf' | ForEach-Object { $f = -split $_; if ($f.Count -ge 2) { $names[$f[-1]] = $true } }
+          $missing = @('fm1_midi_input_sysex','fm1_midi_input_sysex.update','platform_enter_mask_usb_update',
+            'connectivity_event_handle','usb_receive.update_magic','user_setup_filter',
+            'fm1_update_init','fm1_update_message','fm1_update_busy','fm1_app_sysex','fm1_audio_suspend','fm1_audio_resume') |
+            Where-Object { !$names.ContainsKey($_) }
+          if ($missing) { throw "Update path symbols missing: $($missing -join ', ')" }
+          Write-Host 'Update path symbols present.'
       # Artifacts are not always reachable: print size, heap and the largest
       # contributors into the log. The packager limit is 453,921 app bytes.
       - name: Report image size, heap and largest symbols
@@ -116,6 +131,8 @@ jobs:
       - name: Build the browser preview (downloads and verifies WASI SDK 27 on first use)
         shell: powershell
         run: ./tools/Build-Web.ps1 -LocalPreview
+      - name: Headless check that the simulator boots into SeqAdv, plays MIDI and sound
+        run: node tests/seqadv/sim_smoke.js build/web/simulator.wasm
       - uses: actions/upload-artifact@v4
         with:
           name: smk37-simulator
