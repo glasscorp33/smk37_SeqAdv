@@ -115,3 +115,44 @@ list = render(0.5);
 check(!list.some(v => (v & 0xff) === 0xf8) && !leds()[LED.PLAY], 'stopped after RESET (no clock, PLAY LED off)');
 check(pixels().subarray(4 * 240, 18 * 240).some(v => v), 'SeqAdv screen drawn');
 
+// Installer sample check (app/transfer.c): the page's project-library
+// protocol (sdk/WebUpdate.js demoFrame/demoParse) gets a valid library info
+// and "samples ready" (sdk/Samples.js status() === 2); everything else is
+// refused with 71.
+{
+  const pack7 = (bytes) => { const out = []; let bits = 0, value = 0; for (const b of bytes) { value |= b << bits; bits += 8; while (bits >= 7) { out.push(value & 127); value >>>= 7; bits -= 7; } } if (bits) out.push(value & 127); return out; };
+  const frame = (command, token, payload = []) => { const d = [240, 125, 70, 77, 2, command, token & 127, token >> 7, ...pack7(payload)]; d.push((-d.slice(1).reduce((a, b) => a + b, 0)) & 127, 247); return d; };
+  const parse = (bytes) => {
+    if (bytes.length < 10 || bytes.length > 96 || bytes[0] !== 240 || bytes.at(-1) !== 247 || bytes[1] !== 125 || bytes[2] !== 70 || bytes[3] !== 77 || bytes[4] !== 2) return null;
+    if (bytes.slice(1, -1).some(b => b > 127) || bytes.slice(1, -1).reduce((a, b) => a + b, 0) % 128) return null;
+    let value = 0, bits = 0; const out = [];
+    for (const b of bytes.slice(8, -2)) { value |= b << bits; bits += 7; if (bits >= 8) { out.push(value & 255); value >>>= 8; bits -= 8; } }
+    if (value || bits >= 7) return null;
+    return { command: bytes[5], token: bytes[6] | bytes[7] << 7, data: out };
+  };
+  c.sim_midi_capture(1);
+  const query = (command, payload = []) => {
+    const f = frame(command, 1234, payload);
+    new Uint8Array(c.memory.buffer, c.sim_file(), f.length).set(f);
+    if (c.sim_midi(f.length)) throw Error('sim_midi refused the frame');
+    render(0.02);
+    for (let v; (v = c.sim_midi_output());) {
+      const bytes = Array.from(new Uint8Array(c.memory.buffer, c.sim_file(), v & 255));
+      const r = parse(bytes);
+      if (r && r.command === (command | 64) && r.token === 1234) return r.data;
+    }
+    return null;
+  };
+  const le = (a, at, n) => a.slice(at, at + n).reduce((s, b, i) => s + b * 2 ** (8 * i), 0);
+  const info = query(0);
+  check(info && info[0] === 0 && info.length === 15 && info[2] === 16 && info[1] === 4 && le(info, 4, 2) === 4064,
+    'installer: library info accepted by the page (16 slots, 4064 bytes)');
+  const ext = [query(21), query(22)];
+  check(ext.every(r => r && r[0] === 71 && r.length === 1), 'installer: extensions 21/22 answered 71 (not supported)');
+  const samples = query(11);
+  check(samples && samples[0] === 0 && samples.length === 10 && samples[1] === 2 && le(samples, 2, 4) === 512 && le(samples, 6, 4) === 466944,
+    'installer: sample status 2 (ready), empty bank in the 466,944-byte region');
+  const writes = [query(12, [0, 2, 0, 0]), query(3, [0, 0, 224, 15]), query(7, [0])];
+  check(writes.every(r => r && r[0] === 71), 'installer: sample/project writes and saves refused (71)');
+  c.sim_midi_capture(0);
+}
