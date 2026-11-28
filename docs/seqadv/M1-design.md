@@ -3,6 +3,12 @@
 Branch: `m1-sequencer` (from `m0-test-app`). Target: M-VAVE SMK-37 Elite.
 Read `docs/seqadv/M1-design.md` (this file) fully before changing code.
 
+> **Since M1.5 (`docs/seqadv/M1.5-dedicated.md`, branch `m2-dedicated`)**
+> SeqAdv is a dedicated firmware: it boots into the sequencer, the stock
+> app is removed, and section 2 rules 1 and 2 and the SHIFT + top key entry
+> no longer apply (the update path was shown to live in the library, not in
+> `app/transfer.c`). Rules 3 to 6 still hold.
+
 ## 1. Goal
 
 A first usable sequencer inside the firmware: transport, tempo, MIDI clock out,
