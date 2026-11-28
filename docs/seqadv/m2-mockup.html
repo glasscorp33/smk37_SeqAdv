@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SeqAdv M2 – screen and pad mockup</title>
+<style>
+  :root { --scale: 2; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #17181b; color: #ddd; font-family: system-ui, sans-serif; }
+  header { padding: 14px 20px 0; }
+  header h1 { margin: 0 0 4px; font-size: 18px; }
+  header p { margin: 0; color: #9aa; font-size: 13px; max-width: 980px; line-height: 1.45; }
+  .wrap { display: flex; gap: 26px; padding: 16px 20px 30px; flex-wrap: wrap; align-items: flex-start; }
+  .unit { background: #2a2a2e; border-radius: 16px; padding: 18px 20px 20px; box-shadow: 0 8px 30px #0008; }
+  .top { display: flex; gap: 18px; align-items: flex-start; }
+  .lcdbox { box-sizing: content-box; width: calc(240px * var(--scale)); height: calc(240px * var(--scale)); position: relative; overflow: hidden; border: 6px solid #0b0b0c; border-radius: 6px; background: #000; }
+  canvas#lcd { width: 240px; height: 240px; transform: scale(var(--scale)); transform-origin: 0 0; image-rendering: pixelated; position: absolute; left: 0; top: 0; }
+  .buttons { display: grid; grid-template-columns: repeat(3, 84px); gap: 6px; }
+  .btn { font: 600 10px system-ui; color: #ddd; background: #3a3b40; border: 1px solid #555; border-radius: 6px; padding: 7px 4px; cursor: pointer; text-align: center; line-height: 1.2; }
+  .btn small { display: block; font-weight: 400; color: #9a9; font-size: 9px; margin-top: 2px; }
+  .btn.on { background: #e9e9e9; color: #111; }
+  .btn.on small { color: #444; }
+  .btn.rec.on { background: #e33; color: #fff; }
+  .knobs { display: grid; grid-template-columns: repeat(4, 54px); gap: 6px; margin-top: 12px; }
+  .knob { text-align: center; font-size: 10px; color: #aaa; }
+  .knob input { width: 50px; }
+  .pads { display: grid; grid-template-columns: repeat(8, 54px); gap: 7px; margin-top: 16px; }
+  .pad { height: 46px; border-radius: 6px; border: 1px solid #000; cursor: pointer; position: relative; font: 600 10px system-ui; color: #000b; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 3px; }
+  .padrow { grid-column: 1 / -1; font-size: 10px; color: #888; margin: 2px 0 -4px; }
+  .keys { display: flex; margin-top: 14px; height: 58px; position: relative; }
+  .key { width: 22px; height: 58px; background: #eee; border: 1px solid #555; border-radius: 0 0 4px 4px; cursor: pointer; }
+  .key.black { width: 14px; height: 36px; background: #111; margin: 0 -7px; z-index: 2; position: relative; }
+  .key.down { background: #8fd; } .key.black.down { background: #2a8; }
+  .side { max-width: 400px; font-size: 13px; line-height: 1.5; color: #bbb; }
+  .side h2 { font-size: 14px; color: #eee; margin: 0 0 6px; }
+  .side table { border-collapse: collapse; width: 100%; font-size: 12px; margin-bottom: 14px; }
+  .side td { border-top: 1px solid #333; padding: 3px 4px; vertical-align: top; }
+  .side td:first-child { color: #eee; white-space: nowrap; }
+  .controls { margin-top: 12px; font-size: 12px; color: #aaa; display: flex; gap: 6px; align-items: center; }
+  .controls button { font: inherit; padding: 3px 8px; border-radius: 5px; border: 1px solid #555; background: #333; color: #ddd; cursor: pointer; }
+  .controls button.on { background: #ddd; color: #111; }
+  .q { color: #ffb02e; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SeqAdv M2 — screens and pads (mockup)</h1>
+  <p>The SMK-37 Elite's 240 × 240 screen, drawn at real resolution and enlarged. Everything is clickable: the panel buttons, the 16 pads,
+  knobs K1–K4 (sliders) and the keys. The data is made up. Button names are those of the Open firmware; <span class="q">orange</span> notes
+  mark what needs checking against your Elite's printed labels.</p>
+</header>
+<div class="wrap">
+  <div class="unit">
+    <div class="top">
+      <div>
+        <div class="lcdbox"><canvas id="lcd" width="240" height="240"></canvas></div>
+        <div class="controls">Size:
+          <button data-s="1">1×</button><button data-s="2" class="on">2×</button><button data-s="3">3×</button>
+        </div>
+      </div>
+      <div>
+        <div class="buttons" id="buttons"></div>
+        <div class="knobs" id="knobs"></div>
+      </div>
+    </div>
+    <div class="pads" id="pads"></div>
+    <div class="keys" id="keys"></div>
+  </div>
+  <div class="side">
+    <h2>Proposed controls</h2>
+    <table>
+      <tr><td>PLAY</td><td>Play / stop</td></tr>
+      <tr><td>REC</td><td>Record arm: keys and pads record into the selected track while it plays</td></tr>
+      <tr><td>PAD / STEP</td><td>Pad mode: <b>TRACK</b> (top row select, bottom row mute) → <b>STEP</b> (pads = 16 steps of the page) → <b>PLAY</b> (drum track: pads play its sounds)</td></tr>
+      <tr><td>FADER BANK</td><td>Track bank A (1–8) / B (9–16)</td></tr>
+      <tr><td>EDIT</td><td>Screen: TRACK (controls) ↔ STEPS (grid)</td></tr>
+      <tr><td>&lt; / &gt;</td><td>Step page −/+ (8 pages of 16 = 128 steps)</td></tr>
+      <tr><td>OCT − / +</td><td>Keyboard octave</td></tr>
+      <tr><td>SHIFT</td><td>(printed KNOB BANK) Shift: + pad in STEP/PLAY mode selects (top) or mutes (bottom); + K1 = swing</td></tr>
+      <tr><td>SCL</td><td>Hold + key: transpose (later, M4)</td></tr>
+      <tr><td>K1–K4</td><td>TRACK screen: the 4 knobs of the current knob bank · STEPS screen: K1 tempo, K2 length, K3 gate, K4 velocity of the selected step</td></tr>
+    </table>
+    <h2>In STEP mode, entering notes</h2>
+    <p>Tap a pad: toggle the step (it takes the last notes played). <b>Hold</b> a pad and press keys: set its notes.
+    New in M2, for the simulator and one-handed use: <b>SHIFT + pad</b> selects a step without toggling it; keys then set its notes until another step is selected.</p>
+    <p class="q">To check on your Elite: the printed labels of buttons 6–15 (ARP, PAD/STEP, SCL, ENV/LFO, MIX, BT, HOME/SRC, EDIT, FX, SEQ in the Open firmware's naming). A photo of the panel is enough.</p>
+  </div>
+</div>
+<script>
+// ---------------- data ----------------
+const TRACK_COLORS = ["#ff5a5a","#ffb02e","#ffe14d","#7cf08a","#4fd6c8","#5fa8ff","#b58cff","#ff7fd0",
+                      "#ff8d6a","#d8c65a","#9be37a","#5ee0e0","#6f8cff","#c79bff","#ff9fb8","#cfcfcf"];
+const NAMES = ["S-1 #1","S-1 #2","T-8 DRM","T-8 BASS","P-6 PADS","P-6 GRAN","FM-1","SPARE",
+               "TRACK 9","TRACK 10","TRACK 11","TRACK 12","TRACK 13","TRACK 14","TRACK 15","TRACK 16"];
+const CH = [1,2,10,2,11,4,5,6,7,8,9,12,13,14,15,16];
+const tracks = NAMES.map((n,i)=>({ name:n, ch:CH[i], ports:i===6?"USB":"DIN", muted:false, len: i===2?32:16,
+  drum: i===2||i===4, steps: Array.from({length:128},(_,s)=> i>=8? null :
+    (i===2 ? (s%4===0? {n:[36],v:110}: s%8===4? {n:[38],v:100}: s%2===1&&s%8!==7? {n:[42],v:70}:null) :
+     i===0 ? ([0,3,6,8,10,12,14].includes(s%16)? {n:[48+[0,0,3,0,7,5,3][[0,3,6,8,10,12,14].indexOf(s%16)]],v:100}:null) :
+     i===3 ? (s%4===2? {n:[36],v:90}:null) : (s%8===0? {n:[60,64,67],v:80}:null))) }));
+const KNOBS = { 0:["CUTOFF","RESO","ENV MOD","DECAY","LFO RATE","LFO>PIT","GLIDE","SUB OSC"],
+                2:["BD TUNE","BD DECAY","SD TONE","SD SNAPPY","HH DECAY","ACCENT","CLAP","LEVEL"] };
+const FADERS = ["VOLUME","PAN","DRIVE","DELAY"];
+let st = { play:false, rec:false, bpm:120, swing:0, step:0, tick:0, sel:0, bank:0, mode:"TRACK", screen:"TRACK",
+  page:0, selStep:0, held:null, knobVals:[72,40,96,64,20,0,30,10], faderVals:[100,64,20,30], last:[60], oct:0 };
+
+// ---------------- tiny 5x7 font ----------------
+const F = {};
+(`A:0e11111f111111,B:1e11111e11111e,C:0e11101010110e,D:1e11111111111e,E:1f10101e10101f,F:1f10101e101010,G:0e11101711110f,H:1111111f111111,I:0e04040404040e,J:0702020202120c,K:11121418141211,L:1010101010101f,M:111b1515111111,N:11111915131111,O:0e11111111110e,P:1e11111e101010,Q:0e111111151209,R:1e11111e141211,S:0f10100e01011e,T:1f040404040404,U:1111111111110e,V:11111111110a04,W:11111115151b11,X:11110a040a1111,Y:11110a04040404,Z:1f01020408101f,0:0e11131519110e,1:040c040404040e,2:0e11010204081f,3:1f02040201110e,4:02060a121f0202,5:1f101e0101110e,6:0608101e11110e,7:1f010204080808,8:0e11110e11110e,9:0e11110f01020c,-:000000001f0000,+:0004041f040400,.:0000000000000c,/:00010204081000,#:0a0a1f0a1f0a0a,>:08040201020408,<:02040810080402,=:00001f001f0000,%:18190204081313,:::000c0c000c0c00,|:04040404040404,*:00040e1f0e0400`).split(",").forEach(e=>{
+  const k=e[0], h=e.slice(2); const rows=[]; for(let i=0;i<7;i++) rows.push(parseInt(h.substr(i*2,2),16)||0); F[k]=rows; });
+F[" "]=[0,0,0,0,0,0,0]; F[":"]=[0,12,12,0,12,12,0];
+const cv=document.getElementById("lcd"), g=cv.getContext("2d");
+function txt(s,x,y,c,sc=1){ s=String(s).toUpperCase(); g.fillStyle=c;
+  for(const ch of s){ const r=F[ch]||F[" "]; for(let j=0;j<7;j++) for(let i=0;i<5;i++) if(r[j]&(16>>i)) g.fillRect(x+i*sc,y+j*sc,sc,sc); x+=6*sc; } return x; }
+function rect(x,y,w,h,c){ g.fillStyle=c; g.fillRect(x,y,w,h); }
+function frame(x,y,w,h,c){ g.fillStyle=c; g.fillRect(x,y,w,1); g.fillRect(x,y+h-1,w,1); g.fillRect(x,y,1,h); g.fillRect(x+w-1,y,1,h); }
+function noteName(n){ return ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"][n%12]+(Math.floor(n/12)-1); }
+const DRUM = {36:"BD",38:"SD",42:"CH",46:"OH",39:"CP"};
+
+// ---------------- screens ----------------
+function header(){
+  rect(0,0,240,240,"#000");
+  rect(0,0,240,22,"#15161a");
+  // transport
+  if(st.play){ g.fillStyle="#59e36b"; g.beginPath(); g.moveTo(5,4); g.lineTo(14,10); g.lineTo(5,16); g.fill(); }
+  else rect(5,5,10,10,"#bbb");
+  if(st.rec){ g.fillStyle="#ff4040"; g.beginPath(); g.arc(23,10,5,0,7); g.fill(); }
+  txt(st.bpm,32,4,"#fff",2);
+  txt("BPM",70,11,"#888");
+  const bar=Math.floor(st.step/16)+1, beat=Math.floor((st.step%16)/4)+1;
+  txt(String(bar).padStart(2," ")+"."+beat,92,4,"#5fd7ff",2);
+  if(st.swing) txt("SW"+(50+st.swing*2)+"%",148,11,"#ffb02e");
+  txt(st.bank?"B":"A",224,4,"#fff",2);
+  // track chips
+  for(let i=0;i<8;i++){
+    const t=st.bank*8+i, tr=tracks[t], x=1+i*30, y=24;
+    const c=TRACK_COLORS[t];
+    if(tr.muted){ frame(x,y,28,14,c); txt(t+1,x+(t+1>9?3:6),y+4,"#555"); }
+    else { rect(x,y,28,14,c+"55"); txt(t+1,x+(t+1>9?3:6),y+4,"#fff"); }
+    if(t===st.sel){ rect(x,y+15,28,3,"#fff"); }
+    // activity
+    const s=tr.steps[st.step%tr.len]; if(st.play && s && !tr.muted) rect(x+22,y+3,3,3,"#fff");
+  }
+}
+function trackLine(){
+  const tr=tracks[st.sel], c=TRACK_COLORS[st.sel];
+  rect(0,44,4,30,c);
+  txt("T"+(st.sel+1),8,46,c,2);
+  txt(tr.name,40,46,"#fff",2);
+  txt("CH "+String(tr.ch).padStart(2,"0")+"  "+tr.ports+"  SEQ 01  LEN "+tr.len,8,66,"#999");
+}
+function footer(t){ rect(0,229,240,11,"#111"); txt(t,3,231,"#ffd84a"); }
+
+function drawTrack(){
+  header(); trackLine();
+  const names=KNOBS[st.sel]||["KNOB 1","KNOB 2","KNOB 3","KNOB 4","KNOB 5","KNOB 6","KNOB 7","KNOB 8"];
+  txt("KNOB BANK 1 "+(st.sel===0?"FILTER/ENV":st.sel===2?"DRUMS":"MAIN"),8,82,"#5fd7ff");
+  for(let i=0;i<8;i++){
+    const x=4+(i%4)*59, y=94+Math.floor(i/4)*40, v=st.knobVals[i];
+    frame(x,y,56,37,"#333");
+    txt(names[i].slice(0,9),x+3,y+3,"#ccc");
+    txt(v,x+3,y+14,"#fff",2);
+    rect(x+3,y+31,50,3,"#333"); rect(x+3,y+31,Math.round(50*v/127),3,TRACK_COLORS[st.sel]);
+  }
+  txt("FADERS",8,177,"#5fd7ff");
+  for(let i=0;i<4;i++){
+    const y=187+i*10, v=st.faderVals[i];
+    txt(FADERS[i],8,y,"#ccc");
+    rect(70,y+1,130,5,"#333"); rect(70,y+1,Math.round(130*v/127),5,TRACK_COLORS[st.sel]);
+    txt(v,206,y,"#fff");
+  }
+  footer(st.mode+" PADS  EDIT STEPS  K1-K4 KNOBS");
+}
+function drawSteps(){
+  header(); trackLine();
+  const tr=tracks[st.sel], c=TRACK_COLORS[st.sel];
+  txt("PAGE "+(st.page+1)+"/8",8,82,"#5fd7ff");
+  txt("STEP "+(st.selStep+1),110,82,"#fff");
+  // 8x2 tiles mirroring the pads
+  for(let i=0;i<16;i++){
+    const s=st.page*16+i, x=4+(i%8)*29, y=94+Math.floor(i/8)*34, stp=tr.steps[s];
+    const beyond=s>=tr.len, here=st.play && st.step%tr.len===s;
+    if(beyond){ frame(x,y,27,31,"#222"); continue; }
+    if(stp){ const a=0.35+0.65*stp.v/127; rect(x,y,27,31,c); g.globalAlpha=1-a; rect(x,y,27,31,"#000"); g.globalAlpha=1; }
+    else frame(x,y,27,31,"#444");
+    if(here) frame(x-1,y-1,29,33,"#fff");
+    if(s===st.selStep) { frame(x,y,27,31,"#ff4040"); frame(x+1,y+1,25,29,"#ff4040"); }
+    txt(s+1,x+3,y+3,stp?"#000":"#666");
+    if(stp) txt(tr.drum?(DRUM[stp.n[0]]||stp.n[0]):noteName(stp.n[0]).replace("#",""),x+3,y+21,"#000");
+  }
+  // overview strip, 128 steps
+  txt("OVERVIEW",8,166,"#5fd7ff");
+  for(let s=0;s<128;s++){
+    const x=4+Math.floor(s/16)*29+(s%16)*1.75, y=178;
+    if(s>=tr.len){ continue; }
+    rect(Math.floor(x),y,1,tr.steps[s]?8:2,tr.steps[s]?c:"#444");
+  }
+  for(let p=0;p<8;p++){ frame(3+p*29,176,28,12,p===st.page?"#fff":"#222"); }
+  if(st.play) rect(4+Math.floor((st.step%tr.len)/16)*29+((st.step%tr.len)%16)*1.75,175,1,14,"#fff");
+  const stp=tr.steps[st.selStep];
+  txt("NOTES",8,196,"#888"); txt(stp? stp.n.map(n=>tr.drum?(DRUM[n]||n):noteName(n)).join(" ") : "-",60,196,"#fff");
+  txt("VEL",8,207,"#888"); txt(stp?stp.v:"-",60,207,"#fff");
+  txt("GATE",120,207,"#888"); txt(stp?"50%":"-",160,207,"#fff");
+  txt("K1 BPM K2 LEN K3 GATE K4 VEL",8,218,"#666");
+  footer(st.mode+" PADS  < > PAGE  EDIT TRACK");
+}
+function draw(){ if(st.screen==="TRACK") drawTrack(); else drawSteps(); drawPads(); drawButtons(); }
+
+// ---------------- panel ----------------
+const BTN = [["PLAY","play/stop"],["REC","record"],["PAD / STEP","pad mode"],["FADER BANK","track bank"],["EDIT","screen"],["SHIFT","KNOB BANK"],["<","page −"],[">","page +"],["OCT −","octave"],["OCT +","octave"],["SCL","transpose (M4)"]];
+function drawButtons(){
+  const b=document.getElementById("buttons"); b.innerHTML="";
+  BTN.forEach(([n,s])=>{ const e=document.createElement("div"); e.className="btn"+(n==="REC"?" rec":"");
+    if((n==="PLAY"&&st.play)||(n==="REC"&&st.rec)||(n==="FADER BANK"&&st.bank)||(n==="SHIFT"&&st.shift)) e.classList.add("on");
+    e.innerHTML=n+"<small>"+(n==="PAD / STEP"?st.mode:n==="EDIT"?st.screen:s)+"</small>";
+    e.onclick=()=>press(n); b.appendChild(e); });
+}
+function press(n){
+  if(n==="PLAY"){ st.play=!st.play; if(st.play){ st.step=0; } }
+  if(n==="REC") st.rec=!st.rec;
+  if(n==="PAD / STEP") st.mode = st.mode==="TRACK"?"STEP":st.mode==="STEP"?(tracks[st.sel].drum?"PLAY":"TRACK"):"TRACK";
+  if(n==="FADER BANK"){ st.bank^=1; if(Math.floor(st.sel/8)!==st.bank) st.sel=st.bank*8; }
+  if(n==="EDIT") st.screen = st.screen==="TRACK"?"STEPS":"TRACK";
+  if(n==="SHIFT") st.shift=!st.shift;
+  if(n==="<") { st.page=Math.max(0,st.page-1); st.selStep=st.page*16; }
+  if(n===">") { st.page=Math.min(7,st.page+1); st.selStep=st.page*16; }
+  if(n==="OCT −") st.oct=Math.max(-3,st.oct-1);
+  if(n==="OCT +") st.oct=Math.min(3,st.oct+1);
+  draw();
+}
+function drawPads(){
+  const p=document.getElementById("pads"); p.innerHTML="";
+  const tr=tracks[st.sel];
+  const lab=document.createElement("div"); lab.className="padrow";
+  lab.textContent = st.mode==="TRACK"? "TRACK mode — top row: select track · bottom row: mute / unmute" :
+                    st.mode==="STEP"? "STEP mode — steps "+(st.page*16+1)+"–"+(st.page*16+16)+" of "+tr.name+" (tap: on/off · hold + keys: notes · SHIFT+pad: select)" :
+                    "PLAY mode — pads play "+tr.name+"'s sounds";
+  p.appendChild(lab);
+  for(let i=0;i<16;i++){
+    const e=document.createElement("div"); e.className="pad"; let bg="#1a1a1a", label="";
+    if(st.mode==="TRACK"){
+      const t=st.bank*8+(i%8), c=TRACK_COLORS[t];
+      if(i<8){ bg = t===st.sel? c : c+"66"; label = t===st.sel? "SEL "+(t+1) : String(t+1); }
+      else { bg = tracks[t].muted? "#222" : c+"aa"; label = tracks[t].muted? "MUTED":"ON"; }
+    } else if(st.mode==="STEP"){
+      const s=st.page*16+i, stp=tr.steps[s], c=TRACK_COLORS[st.sel];
+      if(s>=tr.len){ bg="#000"; } else if(st.play && st.step%tr.len===s){ bg="#fff"; } else bg = stp? c : "#2c2c2c";
+      if(s===st.selStep) e.style.outline="3px solid #ff4040";
+      label = s<tr.len? String(s+1):"";
+    } else { const c=TRACK_COLORS[st.sel]; bg=c+"88"; label=["BD","SD","CH","OH","CP","RIM","LT","HT","CY","CB","MA","CL","LC","HC","AC","—"][i]; }
+    e.style.background=bg; e.textContent=label;
+    e.onmousedown=()=>padDown(i); e.onmouseup=()=>{ st.held=null; };
+    p.appendChild(e);
+  }
+}
+function padDown(i){
+  const tr=tracks[st.sel];
+  if(st.mode==="TRACK"){
+    const t=st.bank*8+(i%8);
+    if(i<8) st.sel=t; else tracks[t].muted=!tracks[t].muted;
+  } else if(st.mode==="STEP"){
+    const s=st.page*16+i; if(s>=tr.len) return;
+    st.selStep=s;
+    if(!st.shift){ tr.steps[s] = tr.steps[s]? null : {n:[...st.last],v:100}; }
+    st.held=s; st.screen="STEPS";
+  }
+  draw();
+}
+function keyDown(k){
+  const note=48+k+st.oct*12;
+  st.last=[note];
+  const tr=tracks[st.sel];
+  if(st.mode==="STEP" && (st.held!==null || st.shift)){
+    tr.steps[st.selStep]={n:[note],v:100};
+  }
+  draw();
+}
+// knobs
+const kn=document.getElementById("knobs");
+["K1","K2","K3","K4"].forEach((n,i)=>{ const d=document.createElement("div"); d.className="knob";
+  d.innerHTML=n+"<br><input type=range min=0 max=127 value=64>"; const r=d.querySelector("input");
+  r.oninput=()=>{ const v=+r.value;
+    if(st.screen==="TRACK") st.knobVals[i]=v;
+    else { const tr=tracks[st.sel];
+      if(i===0) st.bpm=60+Math.round(v*1.4);
+      if(i===1) tr.len=Math.max(1,Math.round(v));
+      if(i===3 && tr.steps[st.selStep]) tr.steps[st.selStep].v=v; }
+    draw(); };
+  kn.appendChild(d); });
+// keys
+const keys=document.getElementById("keys");
+for(let k=0;k<25;k++){ const black=[1,3,6,8,10].includes(k%12); const e=document.createElement("div"); e.className="key"+(black?" black":"");
+  e.onmousedown=()=>{ e.classList.add("down"); keyDown(k); }; e.onmouseup=e.onmouseleave=()=>e.classList.remove("down"); keys.appendChild(e); }
+// scale
+document.querySelectorAll(".controls button").forEach(b=>b.onclick=()=>{ document.documentElement.style.setProperty("--scale",b.dataset.s);
+  document.querySelectorAll(".controls button").forEach(x=>x.classList.toggle("on",x===b)); });
+// transport
+setInterval(()=>{ if(st.play){ st.step=(st.step+1)%128; draw(); } }, 125);
+draw();
+</script>
+</body>
+</html>
