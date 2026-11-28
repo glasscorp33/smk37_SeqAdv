@@ -130,7 +130,7 @@ static void sq_live(unsigned key, unsigned velocity)
     }
     if (!velocity) return;
     if (velocity > 127U) velocity = 127;    /* a data byte must stay below 0x80 */
-    const struct seq_track *t = seq_track();
+    const struct seq_track *t = seq_track(0);
     uint8_t on[3] = {(uint8_t)(0x90 | t->channel), (uint8_t)(SQ_KEY_BASE + key), (uint8_t)velocity};
     sq_emit(t->ports, on, 3);
     sq.live_note[key] = on[1]; sq.live_channel[key] = t->channel; sq.live_ports[key] = t->ports;
@@ -175,9 +175,9 @@ void seqadv_event(unsigned kind, unsigned id, int value)
                 unsigned step = sq.page * 16U + sq.pad_held;
                 if (!sq.pad_keyed) {
                     uint8_t n = (uint8_t)note;
-                    (void)seq_step_set(step, &n, 1, (unsigned)value, seq_step(step)->gate);
+                    (void)seq_step_set(0, step, &n, 1, (unsigned)value, seq_step(0, step)->gate);
                     sq.pad_keyed = 1;
-                } else (void)seq_step_add_note(step, note);
+                } else (void)seq_step_add_note(0, step, note);
                 sq.selected = (uint8_t)step;
             }
         }
@@ -189,8 +189,8 @@ void seqadv_event(unsigned kind, unsigned id, int value)
             return;
         }
         unsigned step = sq.page * 16U + id;
-        if (seq_step(step)->count) seq_step_clear(step);
-        else (void)seq_step_set(step, sq.last, sq.last_count, SEQ_DEFAULT_VELOCITY, sq.gate);
+        if (seq_step(0, step)->count) seq_step_clear(0, step);
+        else (void)seq_step_set(0, step, sq.last, sq.last_count, SEQ_DEFAULT_VELOCITY, sq.gate);
         sq.selected = (uint8_t)step; sq.pad_held = (uint8_t)id; sq.pad_keyed = 0;
     } else if (kind == SMK37_BUTTON && value) {
         if (id == SQ_BTN_PLAY) sq_run(!seqadv_clock.running);
@@ -199,13 +199,13 @@ void seqadv_event(unsigned kind, unsigned id, int value)
             if (page != sq.page) { sq.page = (uint8_t)page; sq.pad_held = SQ_NONE; sq.dirty_lines = 0xfffU; }
         }
     } else if (kind == SMK37_ENCODER && value) {
-        const struct seq_track *t = seq_track();
+        const struct seq_track *t = seq_track(0);
         if (id == SQ_ENC_TEMPO) sq_tempo((unsigned)sq_clamp((int)seqadv_clock.bpm + value, 30, 300));
-        else if (id == SQ_ENC_LENGTH) seq_set_length((unsigned)sq_clamp((int)t->length + value, 1, SEQ_STEPS));
-        else if (id == SQ_ENC_CHANNEL) seq_set_channel((unsigned)sq_clamp((int)t->channel + value, 0, 15));
+        else if (id == SQ_ENC_LENGTH) seq_set_length(0, (unsigned)sq_clamp((int)t->length + value, 1, SEQ_STEPS));
+        else if (id == SQ_ENC_CHANNEL) seq_set_channel(0, (unsigned)sq_clamp((int)t->channel + value, 0, 15));
         else if (id == SQ_ENC_GATE) {
-            sq.gate = (uint8_t)sq_clamp((int)seq_step(sq.selected)->gate + value, 1, SEQ_GATE_MAX);
-            seq_step_gate(sq.selected, sq.gate);
+            sq.gate = (uint8_t)sq_clamp((int)seq_step(0, sq.selected)->gate + value, 1, SEQ_GATE_MAX);
+            seq_step_gate(0, sq.selected, sq.gate);
         }
     }                                       /* everything else is ignored */
 }
@@ -214,9 +214,9 @@ void seqadv_event(unsigned kind, unsigned id, int value)
 uint32_t seqadv_pad_color(unsigned pad)
 {
     unsigned step = sq.page * 16U + pad;
-    const struct seq_track *t = seq_track();
+    const struct seq_track *t = seq_track(0);
     if (pad >= 16 || step >= t->length) return 0;
-    if (seq_running() && step == seq_position()) return 0x303030;
+    if (seq_running() && step == seq_position(0)) return 0x303030;
     return t->step[step].count ? 0x002814 : 0x040404;
 }
 
@@ -273,14 +273,14 @@ static int sq_line(unsigned line, const char *s, uint16_t color)
 
 static void sq_text_main(char text[SQ_LINES][SQ_TEXT])
 {
-    const struct seq_track *t = seq_track();
-    unsigned running = (unsigned)seq_running(), position = seq_position();
+    const struct seq_track *t = seq_track(0);
+    unsigned running = (unsigned)seq_running(), position = seq_position(0);
     char *p = sq_put(text[0], running ? "SEQADV PLAY " : "SEQADV STOP ");
     p = sq_number(p, (long)seqadv_clock.bpm, 1); sq_put(p, " BPM");
     p = sq_put(text[1], "T1 CH"); p = sq_number(p, t->channel + 1L, 2);
     p = sq_put(p, " LEN"); p = sq_number(p, t->length, 3);
     p = sq_put(p, " P"); p = sq_number(p, sq.page + 1L, 1); sq_put(p, "/8");
-    const struct seq_step *s = seq_step(sq.selected);
+    const struct seq_step *s = seq_step(0, sq.selected);
     p = sq_put(text[2], "S"); p = sq_number(p, sq.selected + 1L, 3);
     if (!s->count) sq_put(p, " ---");
     for (unsigned n = 0; n < s->count; ++n) { *p++ = ' '; p = sq_note_name(p, s->note[n]); }
