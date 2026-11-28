@@ -7,6 +7,9 @@
 enum { LCD_ENABLE=1, LCD_MASTER=1u<<5, LCD_ACK=1u<<14, LCD_DONE=1u<<15,
        LCD_SELECT_PIN=1u<<8, LCD_DATA_PIN=1u<<5 };
 static uint32_t fm1_lcd_timeouts;
+/* Last byte shifted out on SPI1 (MSB first, so its bit 0 is the level the
+ * data output holds afterwards). Read by the pad LED frame (panel.c). */
+static uint8_t fm1_lcd_last;
 static inline void fm1_lcd_deselect(void) {FM1_PR(FM1_PC,FM1_OUT)|=LCD_SELECT_PIN;}
 static inline void fm1_lcd_baud(uint32_t divider) {LCD_REGISTER(4)=divider;}
 static inline unsigned fm1_lcd_ready(void) {return (LCD_REGISTER(0)&LCD_DONE)!=0;}
@@ -38,7 +41,7 @@ static void fm1_lcd_send_cmd(uint8_t command)
 {
     FM1_PR(FM1_PB,FM1_OUT)&=~LCD_DATA_PIN;
     FM1_PR(FM1_PC,FM1_OUT)&=~LCD_SELECT_PIN;
-    LCD_REGISTER(0)|=LCD_ACK;LCD_REGISTER(8)=command;
+    LCD_REGISTER(0)|=LCD_ACK;LCD_REGISTER(8)=command;fm1_lcd_last=command;
 }
 static void fm1_lcd_send_data(const void *data,uint32_t bytes)
 {
@@ -46,5 +49,15 @@ static void fm1_lcd_send_data(const void *data,uint32_t bytes)
     FM1_PR(FM1_PC,FM1_OUT)&=~LCD_SELECT_PIN;
     LCD_REGISTER(0)|=LCD_ACK;
     __asm__ volatile("csync" ::: "memory");
+    if(bytes)fm1_lcd_last=((const uint8_t *)data)[bytes-1];
     LCD_REGISTER(12)=(uint32_t)(uintptr_t)data;LCD_REGISTER(16)=bytes;
+}
+/* One byte on SPI1 with the LCD deselected (the ST7789 ignores SCL while CS
+ * is high). The pad LED frame (panel.c) sends 0x00 this way first, so the
+ * data output is low before IOMAP routes it to the LED chain. */
+static void fm1_lcd_idle_byte(uint8_t value)
+{
+    fm1_lcd_deselect();
+    LCD_REGISTER(0)|=LCD_ACK;LCD_REGISTER(8)=value;fm1_lcd_last=value;
+    fm1_lcd_wait();
 }

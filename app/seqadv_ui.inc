@@ -116,6 +116,7 @@ static struct {
     uint32_t shown_late_min, shown_late_max, shown_late_avg, window_start;
     uint32_t over_phase[3], phase_max[3];   /* late ticks by activity; longest read / draw */
     uint8_t kind, id; int16_t value; uint32_t events;
+    uint8_t diag_page;                      /* DIAG: 0 timing, 1 pad LEDs (K1) */
 } sq;
 
 int seqadv_active(void) { return sq.active; }
@@ -494,6 +495,15 @@ static void sq_button(unsigned id, int value)
     }
 }
 
+/* Pad LED frame mode (app/board/panel.c, DIAG LED view). */
+static unsigned sq_led_mode_now;
+static void sq_led_mode(int delta)
+{
+    sq_led_mode_now = (sq_led_mode_now + SMK37_RGB_MODES + (delta > 0 ? 1U : SMK37_RGB_MODES - 1U)) % SMK37_RGB_MODES;
+#ifndef FM1_OPEN_WEB
+    smk37_rgb_mode(sq_led_mode_now);
+#endif
+}
 static void sq_encoder(unsigned id, int delta)
 {
     if (sq.shift && id == 0) {              /* SHIFT + K1: swing */
@@ -501,6 +511,11 @@ static void sq_encoder(unsigned id, int delta)
         return;
     }
     unsigned t = sq.track;
+    if (sq.screen == SQ_SCREEN_DIAG) {      /* K1: timing / LED view. K2: LED mode */
+        if (id == 0) sq.diag_page = (uint8_t)(delta > 0);
+        else if (id == 1 && sq.diag_page) sq_led_mode(delta);
+        return;
+    }
     if (sq.screen == SQ_SCREEN_MENU) {
         if (id == 0) sq.menu_item = (uint8_t)sq_clamp((int)sq.menu_item + delta, 0, SQ_MENU_ITEMS - 1);
         else if (id == 1) sq_menu_change(delta);
@@ -607,6 +622,11 @@ static char *sq_number(char *out, long value, unsigned width)
     do { digits[n++] = (char)('0' + v % 10U); v /= 10U; } while (v);
     while (n < width) digits[n++] = '0';
     while (n) *out++ = digits[--n];
+    *out = 0; return out;
+}
+static char *sq_hex(char *out, uint32_t value)
+{
+    for (int shift = 28; shift >= 0; shift -= 4) *out++ = "0123456789ABCDEF"[value >> shift & 15U];
     *out = 0; return out;
 }
 static char *sq_note_name(char *out, unsigned note)
@@ -948,7 +968,7 @@ static void sq_text_diag(char text[12][48])
 {
     static const char *const kinds[8] = {"BTN", "KEY", "PRS", "PAD", "ENC", "CMB", "PED", "FDR"};
     char *p;
-    sq_put(text[0], "SEQADV DIAG");
+    sq_put(text[0], "SEQADV DIAG  K1 LED");
     p = sq_put(text[1], seqadv_clock.running ? "RUN  BPM " : "STOP BPM "); sq_number(p, (long)seqadv_clock.bpm, 1);
     p = sq_put(text[2], "TICKS "); sq_number(p, (long)seqadv_clock.consumed, 1);
     p = sq_put(text[3], "LATE MIN US "); sq_number(p, (long)sq.shown_late_min, 1);
@@ -968,15 +988,44 @@ static void sq_text_diag(char text[12][48])
     p = sq_put(text[11], "LAST "); p = sq_put(p, sq.events ? kinds[sq.kind & 7U] : "---");
     *p++ = ' '; p = sq_number(p, sq.id, 1); *p++ = ' '; sq_number(p, sq.value, 1);
 }
+/* DIAG, LED view (K1 right): pad LED frames, app/board/panel.c. Values to
+ * expect: docs/seqadv/M2-design.md, section 15. */
+static void sq_text_led_diag(char text[12][48])
+{
+    static const char *const modes[SMK37_RGB_MODES] = {"FIX", "OLD", "HIGH", "GAP"};
+    struct smk37_rgb_stats r;
+#ifdef FM1_OPEN_WEB
+    memset(&r, 0, sizeof r);                /* no LED chain in the simulator */
+    r.mode = sq_led_mode_now;
+#else
+    smk37_rgb_stats_read(&r);
+#endif
+    char *p;
+    p = sq_put(text[0], "LED DIAG MODE "); sq_put(p, modes[r.mode % SMK37_RGB_MODES]);
+    sq_put(text[1], "K1 PAGE  K2 MODE");
+    p = sq_put(text[2], "SENT "); sq_number(p, (long)r.sent, 1);
+    p = sq_put(text[3], "WAIT LCD "); sq_number(p, (long)r.wait_lcd, 1);
+    p = sq_put(text[4], "WAIT GAP "); sq_number(p, (long)r.wait_gap, 1);
+    p = sq_put(text[5], "LCD BIT1 "); sq_number(p, (long)r.high, 1);
+    p = sq_put(text[6], "US "); p = sq_number(p, (long)r.us, 1); *p++ = ' ';
+    p = sq_number(p, r.sent ? (long)r.us_min : 0L, 1); *p++ = '-'; sq_number(p, (long)r.us_max, 1);
+    p = sq_put(text[7], "TIMEOUT "); p = sq_number(p, (long)r.timeouts, 1);
+    p = sq_put(p, " BUSY "); sq_number(p, (long)r.busy, 1);
+    p = sq_put(text[8], "REG CHG "); p = sq_number(p, (long)r.regs, 1);
+    p = sq_put(p, " WHAT "); sq_number(p, (long)r.regs_which, 1);
+    p = sq_put(text[9], "CON "); p = sq_hex(p, r.con); p = sq_put(p, " BD "); sq_number(p, (long)r.baud, 1);
+    p = sq_put(text[10], "IOMAP "); sq_hex(p, r.iomap);
+    p = sq_put(text[11], "LCD RECOVER "); sq_number(p, (long)r.lcd_recover, 1);
+}
 static void sq_draw_diag_screen(void)
 {
     char lines[12][48];
-    sq_text_diag(lines);
+    if (sq.diag_page) sq_text_led_diag(lines); else sq_text_diag(lines);
     for (unsigned line = 0; line < 12; ++line) {
         lines[line][20] = 0;                /* 20 columns at scale 2 */
         if (!sq_changed(W_DIAG + line, sq_sig_text(lines[line]))) continue;
         unsigned y = 4 + line * 20U;
-        uint16_t c = line == 0 ? SQ_CYAN : line == 10 ? SQ_FAINT : SQ_LIGHT;
+        uint16_t c = line == 0 ? SQ_CYAN : line == (sq.diag_page ? 1U : 10U) ? SQ_FAINT : SQ_LIGHT;
         paint_fill(0, y, 240, 14, BACK);
         sq_text(0, y, lines[line], 2, c, BACK);
     }

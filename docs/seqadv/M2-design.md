@@ -203,7 +203,8 @@ ports, rate, length, DRUM), footer with the pad mode and hints.
   selected track PORTS (DIN+USB / DIN / USB / OFF) and TYPE
   (MELODIC / DRUM).
 - **Diagnostics** (SHIFT + GLOBE, was SHIFT + pad 16): the M1 page,
-  unchanged (lateness, phases, LOST/ERR/RT, LAST raw event).
+  unchanged (lateness, phases, LOST/ERR/RT, LAST raw event). Turn K1 right
+  for the LED view (section 15), left to come back.
 
 Colours: dark panel, one colour per track (16-colour table from the
 mockup), green play triangle, white playhead, red for record and selection.
@@ -408,3 +409,80 @@ Before: on the Cardputer (M-Harbour), BACKUP CURRENT (for example folder
 
 If something is on the wrong key or LED, the diagnostics page's last line
 (`LAST BTN/KEY/ENC n`) gives the raw ID to report.
+
+## 15. Pad LED frames (hardware fault of 2026-11-28)
+
+**Fault.** On the Elite (build 886e37b) about every second pad change in
+TRACK mode made all 16 pads bright primary colours (red, blue, white,
+magenta, cyan, yellow) until the next change; in STEP mode while playing,
+short all-blue flashes.
+
+**Cause (from the code; to be confirmed on hardware).** Those colours are
+the intended frame shifted by exactly one bit: each LED shows its
+neighbour's last bit as its MSB. Worked out for the M2 colours: T1 selected
+`0x5f2121` becomes `0xaf9090`, the dim column colours become `0x830603`
+(red), `0x060682` (blue), `0x828505` (yellow), `0x068385` (cyan),
+`0x868481` (white); STEP steps with notes on T1 (`0x2f1010`) become
+`0x170888` (blue), empty steps stay dim. M1's colours (`0x040404`,
+`0x002814`, `0x303030`) have even channel values, so the same shift only
+dimmed them, which is why it was never seen. The extra bit comes from the
+frame start in `smk37_rgb_service` (`app/board/panel.c`): SPI1 is shared
+with the LCD and its data output keeps the level of the last bit it
+shifted. When `IOMAP CON1` bit 4 routes SPI1 to the LED pin (PC10), a 1
+left by the LCD (bit 0 of the last pixel byte, about every second time)
+puts a short high pulse on the LED line. The 36 zero bytes in front of the
+colours (about 30-50 us, depending on the SPI clock) are shorter than the
+reset time of current WS2812B parts (up to 280 us), so the pulse is taken
+as the first data bit. Ruled out from the code and the library: BAUD/CON
+written while the SPI is busy (only after the LCD DMA is done, one task);
+another task or interrupt touching SPI1, IOMAP CON1, PB7 or PC10 (the scan
+and audio interrupts use SPI2, PORTA and the audio link; in
+`libfm1_engine.a` the only IOMAP CON1 writers are the UART setup, called
+from `fm1_io_start` at start, and no code loads SPI1's address); the
+encoding (nibble table, GRB order, little-endian copy: checked bit by
+bit). Clock changes in the library only happen at start (`clk_early_init`)
+and around low-power sleep from the idle task, which cannot run while the
+control task waits for the frame; a clock change would also make whole
+runs of LEDs white or dark, not a clean one-bit shift.
+
+**Fix.** Before routing SPI1 to the LEDs, one 0x00 byte is shifted with
+the LCD deselected (`fm1_lcd_idle_byte` in `app/board/fm1_lcd_hw.h`; the
+ST7789 ignores the clock while CS is high), so the line is low when the
+LEDs see it. Cost: one byte at the LCD rate, about 1 us. Two frames are
+also kept at least 300 us apart (WS2812 latch). The 200 ms resend
+(2a9398f) is removed: each resend had the same chance of being shifted.
+
+**LED view** (SHIFT + GLOBE, then K1 right; K2 changes MODE, which clears
+the counters and resends the frame):
+
+| Line | Meaning | Expected |
+|---|---|---|
+| `MODE` | FIX (default at boot), OLD (886e37b behaviour), HIGH (shifts 0xFF instead: forces the fault), GAP (HIGH, then at least 300 us of zero bytes before the frame) | FIX |
+| `SENT` | frames sent | +1 per pad colour change |
+| `WAIT LCD` | passes in which a due frame waited for the LCD DMA | grows while the screen redraws; harmless |
+| `WAIT GAP` | passes in which a frame waited for the 300 us latch gap | small, often 0 |
+| `LCD BIT1` | frames where SPI1's last bit before the frame was 1 (the frames the fault hits without the fix) | often about half of `SENT` (depends on the screen content) |
+| `US a b-c` | frame DMA time in us: last, min-max | a few hundred us, min and max within a few %; the 36 leading zero bytes are 36/420 of it |
+| `TIMEOUT`, `BUSY` | frame DMA timeouts; LCD DMA pending at frame start or end | 0, 0 |
+| `REG CHG n WHAT w` | SPI1 CON/BAUD or IOMAP CON1 changed during the frame (w: 1 CON, 2 BAUD, 4 IOMAP) | 0 |
+| `CON`, `BD`, `IOMAP` | SPI1 CON, SPI1 BAUD and IOMAP CON1 read while the frame shifts | write the values down (BD 8 if BAUD reads back; IOMAP has bit 4 set) |
+| `LCD RECOVER` | LCD transfer timeouts, all causes | 0 |
+
+**Hardware experiment** (TRACK pads, DIAG LED view open, transport
+stopped; press top-row pads 1, 2, 3, ... 8 and back, 16 presses per mode):
+
+1. MODE FIX: no scrambled frame. `LCD BIT1` still counts about half.
+2. MODE OLD: scrambled frames again, about as many as `LCD BIT1` counts
+   (each scrambled press should be one that raised `LCD BIT1`).
+3. MODE HIGH: every press scrambled.
+4. MODE GAP: no scrambled frame (the long low line resets the chain and
+   swallows the forced pulse).
+
+1-4 as expected confirm the cause and the fix. HIGH without scrambles
+means SPI1's output does not keep its last level (then write down `US`,
+`CON`, `IOMAP` and report). Scrambles in FIX but not in GAP mean the pulse
+comes from the route switch itself: then the fix needs the long reset of
+GAP mode. Scrambles in GAP too point away from the frame start (report `US`
+min/max, `REG CHG`, `TIMEOUT`). Then repeat 1 with the STEP screen playing
+at 233 BPM for a minute (no blue flashes) and check the timing page:
+`LATE MAX` and `OVER 1MS` as before (section 14).
