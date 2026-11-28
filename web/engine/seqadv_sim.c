@@ -45,9 +45,10 @@ void fm1_web_seqadv_sent(unsigned port, const uint8_t *data, size_t bytes)
     if (port == 0 && bytes <= 3) { last_data = data; last_bytes = (uint8_t)bytes; memcpy(last_copy, data, bytes); }
     if (duplicate || router_depth || !bytes || bytes > 3 || !seqadv_active()) return;
     unsigned status = data[0], note = (status & 0xe0U) == 0x80U && bytes == 3;
+    unsigned controller = (status & 0xf0U) == 0xb0U && bytes == 3;   /* knob/fader CCs (M2) */
     unsigned realtime = bytes == 1 && (status == 0xf8 || status == 0xfa || status == 0xfb || status == 0xfc);
     if (note && (flags & SOUND_INTERNAL)) (void)fm1_midi_post(data, bytes);
-    if ((note || realtime) && (flags & SOUND_FORWARD)) {
+    if ((note || controller || realtime) && (flags & SOUND_FORWARD)) {
         if (out_write - out_read >= OUT_QUEUE) { ++out_dropped; return; }
         uint32_t packed = (uint32_t)bytes << 24;
         for (size_t i = 0; i < bytes; ++i) packed |= (uint32_t)data[i] << (8U * i);

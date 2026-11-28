@@ -271,16 +271,25 @@ EXPORT("sim_smk37") int sim_smk37(unsigned kind,unsigned id,int value)
     if(kind!=SMK37_ENCODER && value<0)return -1;
     smk37_mode=1;smk37_control_event(kind,id,value);fm1_web_control();return 0;
 }
+/* Bit 0: FADER BANK lit (SeqAdv track bank B). */
 EXPORT("sim_smk37_state") unsigned sim_smk37_state(void)
-{ return (smk37_mode<<2)|((unsigned)controls.knob<<16); }
+{ return (smk37_fader_bank()?1U:0U)|(smk37_mode<<2)|((unsigned)controls.knob<<16); }
 EXPORT("sim_smk37_session") unsigned sim_smk37_session(unsigned track)
 { return groove_track_role(track)|(groove_midi_input_channel(track)<<8); }
 /* The stock key/pad instrument assignment no longer exists. */
 EXPORT("sim_smk37_instruments") unsigned sim_smk37_instruments(void)
 { return (7U<<3)|(groove_midi_input_channel(0)<<6)|(groove_midi_input_channel(7)<<10)|(2U<<14)|(2U<<17); }
+/* SeqAdv: the page shows no pad colours, so each pad shows what it does
+ * (track select/mute, step, note). The page shows a pad's label only when
+ * its bit is set here. */
+void seqadv_pad_label(unsigned pad, char out[8]);
 EXPORT("sim_smk37_pad_labels") const char *sim_smk37_pad_labels(void)
-{ static char labels[16][8]; return &labels[0][0]; }
-EXPORT("sim_smk37_pad_notes") unsigned sim_smk37_pad_notes(void) { return 0; }
+{
+    static char labels[16][8];
+    for (unsigned pad = 0; pad < 16; ++pad) seqadv_pad_label(pad, labels[pad]);
+    return &labels[0][0];
+}
+EXPORT("sim_smk37_pad_notes") unsigned sim_smk37_pad_notes(void) { return 0xffffU; }
 EXPORT("sim_clear") void sim_clear(void)
 {
     /* Clear project slots and their staging sector, not the sample bank.

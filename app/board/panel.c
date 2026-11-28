@@ -19,10 +19,13 @@ void fm1_controls_read(struct fm1_controls *state)
 {
     smk37_scan_read();smk37_controls_snapshot(state);
     state->battery=smk37_battery_adc();
-    unsigned bank=smk37_fader_bank(),pad=smk37_pad_steps()||smk37_pad_focus();
-    unsigned modes=bank|(pad<<1),changed=led_modes==~0U?3:modes^led_modes;
+    /* LED slots follow the raw button IDs (scan.c led_map): 0 KNOB BANK,
+     * 1 FADER BANK, 7 NOTE REPEAT. Only changes are written. */
+    unsigned bank=smk37_fader_bank()!=0,pad=smk37_pad_steps()||smk37_pad_focus(),shift=smk37_shift_led()!=0;
+    unsigned modes=bank|(pad<<1)|(shift<<2),changed=led_modes==~0U?7:modes^led_modes;
     if(changed&1)smk37_led(1,bank);
     if(changed&2)smk37_led(7,pad);
+    if(changed&4)smk37_led(0,shift);
     led_modes=modes;
     for(unsigned i=0;i<16;++i) {
         unsigned key=smk37_screen_pad_key(i);

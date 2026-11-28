@@ -1,15 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
-/* SeqAdv dedicated firmware (M1.5): display and the control-task entry
- * points the instrument library calls (groove_screen_init once at start,
+/* SeqAdv dedicated firmware: display and the control-task entry points the
+ * instrument library calls (groove_screen_init once at start,
  * groove_screen_control on every control pass).
  *
- * The stock Open UI is removed. Kept from it, for the M2 UI:
- *   - the 5x7 font (font, punctuation), also used by SeqAdv's row renderer;
- *   - the two-pass dirty-band renderer: paint_fill, text, paint_changed,
- *     paint_flush (see the comment above paint_changed). Nothing calls it
- *     yet, so the compiler drops it from the firmware; it costs no Flash.
- * SeqAdv itself (mode, controls, screen rows, diagnostics) is in
- * seqadv_ui.inc, included at the end. */
+ * The stock Open UI is removed (M1.5). Kept from it and used by the M2
+ * screens: the 5x7 font (font, punctuation) and the two-pass dirty-band
+ * renderer: paint_fill, text, paint_changed, paint_flush (see the comment
+ * above paint_changed). SeqAdv itself (controls, screens, pads, LEDs,
+ * diagnostics) is in seqadv_ui.inc, included at the end. */
 #include "instrument.h"
 #include "smk37_controls.h"
 #include <string.h>
@@ -64,13 +62,15 @@ static const uint8_t punctuation[32][5] = {
  *     clipped into paint_pixels for that band; the band goes out with
  *     fm1_screen_submit (asynchronous; one band per free DMA).
  * Unchanged bands and unchanged columns are never transferred. The band
- * buffer (16 rows, 7,680 bytes) is also SeqAdv's row buffer (sq_line). */
+ * buffer is 16 rows, 7,680 bytes. SeqAdv's due MIDI goes out before every
+ * band (sq_service), as it did between M1's screen rows. */
 enum { PAINT_ROWS = 16, PAINT_BANDS = FM1_SCREEN_HEIGHT / PAINT_ROWS };
 _Static_assert(FM1_SCREEN_WIDTH * PAINT_ROWS <= FM1_SCREEN_DMA_PIXELS, "LCD band capacity");
 static uint16_t paint_pixels[FM1_SCREEN_WIDTH * PAINT_ROWS];
 static uint8_t paint_left[PAINT_BANDS], paint_right[PAINT_BANDS];
 static unsigned paint_rendering, paint_top, paint_next, paint_x, paint_end;
 static uint32_t paint_priority;
+static void sq_service(void);
 static void paint_mark(unsigned x, unsigned y, unsigned w, unsigned h)
 {
     for (unsigned b = y / PAINT_ROWS; b <= (y + h - 1) / PAINT_ROWS; ++b) {
@@ -166,6 +166,7 @@ static int paint_flush(void (*draw)(void), unsigned budget_ms)
     int done = 1;
     paint_rendering = 1;
     for (unsigned visited = 0; visited < PAINT_BANDS; ++visited) {
+        sq_service();               /* timing path: due MIDI first, then one band */
         if (fm1_screen_pending()) { done = 0; break; }
         unsigned band = paint_next;
         if (paint_priority)
@@ -195,7 +196,6 @@ static int paint_flush(void (*draw)(void), unsigned budget_ms)
 /* SeqAdv (seqadv_ui.inc, below). */
 static void sq_boot(void);
 static void sq_frame(void);
-static void sq_service(void);
 static uint32_t sq_phase(unsigned phase, uint32_t started);
 
 #ifndef FM1_OPEN_WEB
@@ -225,7 +225,7 @@ void groove_screen_init(void)
 }
 /* Library: every control pass, and on each fm1_control_request (the scan
  * interrupt asks for one when a SeqAdv tick is due). Due MIDI goes out
- * first, again between screen rows (sq_frame), as proven in M0/M1. */
+ * first, again before every screen band (paint_flush), as proven in M0/M1. */
 void groove_screen_control(void)
 {
     struct fm1_controls controls;

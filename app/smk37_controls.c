@@ -9,6 +9,8 @@
 void seqadv_event(unsigned kind, unsigned id, int value);
 void seqadv_panic(void);
 uint32_t seqadv_pad_color(unsigned pad);
+unsigned seqadv_fader_bank(void);
+unsigned seqadv_shift(void);
 
 void smk37_controls_reset(void) {}
 void smk37_control_event(unsigned kind, unsigned id, int value) { seqadv_event(kind, id, value); }
@@ -16,8 +18,11 @@ void smk37_control_event(unsigned kind, unsigned id, int value) { seqadv_event(k
 void smk37_controls_snapshot(struct fm1_controls *out) { memset(out, 0, sizeof *out); }
 /* The scanner's event queue overflowed; releases may have been lost. */
 void smk37_controls_panic(void) { seqadv_panic(); }
-/* Panel LEDs and pad colours (app/board/panel.c). */
-unsigned smk37_fader_bank(void) { return 0; }
+/* Panel LEDs and pad colours (app/board/panel.c): FADER BANK lit for track
+ * bank B, KNOB BANK lit while SHIFT is held. The other button LEDs go
+ * through fm1_led_set from seqadv_ui.inc. */
+unsigned smk37_fader_bank(void) { return seqadv_fader_bank(); }
+unsigned smk37_shift_led(void) { return seqadv_shift(); }
 unsigned smk37_pad_steps(void) { return 0; }
 unsigned smk37_pad_focus(void) { return 0; }
 unsigned smk37_screen_pad_key(unsigned pad) { (void)pad; return 255; }

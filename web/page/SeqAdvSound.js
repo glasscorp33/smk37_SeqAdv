@@ -26,7 +26,7 @@
       if(next===output)return;
       allOff(output);output=next;apply();
       if(output)output.open?.().catch(()=>{});
-      say(output?'SeqAdv MIDI goes to '+output.name+'. Enter SeqAdv with SHIFT + highest key.':'SeqAdv MIDI output off.');
+      say(output?'SeqAdv MIDI goes to '+output.name+'.':'SeqAdv MIDI output off.');
     }
     function refresh(){
       const selected=output?.id||'';
