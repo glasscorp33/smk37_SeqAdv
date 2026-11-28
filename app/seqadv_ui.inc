@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
-/* SeqAdv M1: step sequencer mode inside the stock Open firmware.
- *
- * SHIFT (printed KNOB BANK, button 0) + top key (key 36) enters and leaves
- * the mode. While it is active the stock instrument receives no panel
- * events, its MIDI clock is silenced, and this file owns MIDI out on DIN and
- * USB through fm1_midi_send_port. The firmware update path is untouched.
+/* SeqAdv: the step sequencer. Since M1.5 this is the whole firmware UI: the
+ * unit boots into it (groove_screen_init -> sq_boot) and there is no stock
+ * screen to leave to. The instrument library receives no panel events and
+ * the stock MIDI router sends nothing (app/midi_router.c), so this file
+ * alone owns MIDI out on DIN and USB, through fm1_midi_send_port from the
+ * control task. The firmware update path is in the library, untouched.
  *
  * Timing (proven in M0): the scan interrupt checks the 24 MHz tick deadline
  * (seqadv_clock.h) and wakes the control task; sq_service() runs first in
@@ -28,19 +28,18 @@ static void sq_unlock(uint32_t state) { fm1_device_irq_restore(state); }
 #include "seqadv_clock.h"
 #include "seqadv_seq.h"
 struct seqadv_clock seqadv_clock;
-volatile uint8_t seqadv_stock_clock_off;
 volatile uint8_t seqadv_phase;
 
-/* Physical control IDs from smk37_control_event (scanner order, see
- * button_map in smk37_controls.c and the labels in sdk/Simulator.js). */
+/* Physical control IDs from smk37_control_event (scanner order of
+ * app/board/scan.c; printed labels in sdk/Simulator.js and M1-design.md). */
 enum { SQ_BTN_SHIFT = 0, SQ_BTN_OCT_DOWN = 4, SQ_BTN_OCT_UP = 5, SQ_BTN_PLAY = 16,
-       SQ_KEY_MODE = 36, SQ_PAD_DIAG = 15,
+       SQ_PAD_DIAG = 15,
        SQ_ENC_TEMPO = 0, SQ_ENC_LENGTH = 1, SQ_ENC_CHANNEL = 2, SQ_ENC_GATE = 3 };
 enum { SQ_LINES = 12, SQ_COLUMNS = 20, SQ_SCALE = 2, SQ_ROW = 20, SQ_PAGES = SEQ_STEPS / 16,
        SQ_TEXT = 48 /* composed row, longer than the 20 shown columns */,
        SQ_NONE = 255, SQ_KEY_BASE = 48 /* key 0 = C3, key 12 = C4 */ };
 static struct {
-    uint8_t active, ready, shift, clear, diag, page, selected, gate;
+    uint8_t active, shift, clear, diag, page, selected, gate;
     uint8_t pad_held, pad_keyed;            /* pad held for note entry; keys added */
     uint8_t last[SEQ_NOTES], last_count;    /* last notes played on the keys */
     uint8_t live_note[37], live_channel[37], live_ports[37], live_down;
@@ -137,39 +136,32 @@ static void sq_live(unsigned key, unsigned velocity)
     sq.live_note[key] = on[1]; sq.live_channel[key] = t->channel; sq.live_ports[key] = t->ports;
     ++sq.live_down;
 }
-static void sq_leave(void)
+/* Once at start-up, from groove_screen_init. */
+static void sq_boot(void)
 {
-    sq_run(0);
-    for (unsigned key = 0; key < 37; ++key) sq_live(key, 0);
-    sq.active = 0; seqadv_stock_clock_off = 0;
-    saved_cache.shown_page = ~0U;           /* stock page repaints in full */
-}
-static void sq_enter(void)
-{
-    smk37_controls_release();               /* no hanging notes in the instrument */
-    if (!sq.ready) {
-        seq_init();
-        sq.gate = SEQ_DEFAULT_GATE; sq.last[0] = 60; sq.last_count = 1;   /* C4 */
-        sq.ready = 1;
-    }
+    seq_init();
+    sq.gate = SEQ_DEFAULT_GATE; sq.last[0] = 60; sq.last_count = 1;   /* C4 */
     memset(sq.live_note, SQ_NONE, sizeof sq.live_note); sq.live_down = 0;
     sq.pad_held = SQ_NONE; sq.diag = 0;
     memset(sq.shown, 0, sizeof sq.shown);
     sq.dirty_lines = 0xfffU; sq.clear = 1; sq.window_start = fm1_millis();
-    if (!seqadv_clock.bpm) sq_tempo(120);
-    sq.active = 1; seqadv_stock_clock_off = 1;
+    sq_tempo(120);
+    sq.active = 1;
+}
+/* The scanner lost events (queue overflow): key-up, pad-up or SHIFT
+ * release may be among them. End live notes and held states. */
+void seqadv_panic(void)
+{
+    for (unsigned key = 0; key < 37; ++key) sq_live(key, 0);
+    sq.shift = 0; sq.pad_held = SQ_NONE;
 }
 static int sq_clamp(int value, int low, int high) { return value < low ? low : value > high ? high : value; }
 
-/* Called first by smk37_control_event. Returns 1 when the event is consumed. */
-int seqadv_event(unsigned kind, unsigned id, int value)
+/* Every panel event, from smk37_control_event (app/smk37_controls.c). */
+void seqadv_event(unsigned kind, unsigned id, int value)
 {
+    if (!sq.active) return;
     if (kind == SMK37_BUTTON && id == SQ_BTN_SHIFT) sq.shift = value != 0;
-    if (kind == SMK37_KEY && id == SQ_KEY_MODE && value && sq.shift) {
-        if (!sq.active) sq_enter(); else sq_leave();
-        return 1;
-    }
-    if (!sq.active) return 0;
     sq.kind = (uint8_t)kind; sq.id = (uint8_t)id; sq.value = (int16_t)value; ++sq.events;
     if (kind == SMK37_KEY && id < 37) {
         unsigned note = SQ_KEY_BASE + id;
@@ -191,10 +183,10 @@ int seqadv_event(unsigned kind, unsigned id, int value)
         }
         sq_live(id, (unsigned)value);
     } else if (kind == SMK37_PAD && id < 16) {
-        if (!value) { if (sq.pad_held == id) sq.pad_held = SQ_NONE; return 1; }
+        if (!value) { if (sq.pad_held == id) sq.pad_held = SQ_NONE; return; }
         if (sq.shift) {
             if (id == SQ_PAD_DIAG) { sq.diag = !sq.diag; sq.dirty_lines = 0xfffU; }
-            return 1;
+            return;
         }
         unsigned step = sq.page * 16U + id;
         if (seq_step(step)->count) seq_step_clear(step);
@@ -215,11 +207,10 @@ int seqadv_event(unsigned kind, unsigned id, int value)
             sq.gate = (uint8_t)sq_clamp((int)seq_step(sq.selected)->gate + value, 1, SEQ_GATE_MAX);
             seq_step_gate(sq.selected, sq.gate);
         }
-    }
-    return 1;                               /* everything else is ignored in the mode */
+    }                                       /* everything else is ignored */
 }
 
-/* Pad colours while the mode is active (see smk37_pad_color). */
+/* Pad colours (smk37_pad_color, app/board/panel.c). */
 uint32_t seqadv_pad_color(unsigned pad)
 {
     unsigned step = sq.page * 16U + pad;

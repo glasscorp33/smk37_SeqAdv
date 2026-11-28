@@ -8,8 +8,8 @@
  *     routes each channel to the tracks listening on it (default project:
  *     channel 1 = track 1 DX7, channel 10 = track 8 808 kit), and
  *   - a small queue the page drains to a Web MIDI output port.
- * Only while the SeqAdv mode is active, and never for messages sent by the
- * stock MIDI router, so stock behaviour outside the mode is unchanged.
+ * Only while SeqAdv is active (from boot since M1.5), and never for
+ * messages sent by the stock MIDI router (which sends none since M1.5).
  *
  * Nothing here is part of the firmware: web/ is compiled only by
  * tools/Build-Web.ps1. */
@@ -24,7 +24,6 @@
 #endif
 
 int seqadv_active(void);
-extern void groove_screen_snapshot(uint8_t state[8]);
 
 enum { SOUND_INTERNAL = 1, SOUND_FORWARD = 2, OUT_QUEUE = 256 };
 static unsigned flags = SOUND_INTERNAL;
@@ -47,11 +46,7 @@ void fm1_web_seqadv_sent(unsigned port, const uint8_t *data, size_t bytes)
     if (duplicate || router_depth || !bytes || bytes > 3 || !seqadv_active()) return;
     unsigned status = data[0], note = (status & 0xe0U) == 0x80U && bytes == 3;
     unsigned realtime = bytes == 1 && (status == 0xf8 || status == 0xfa || status == 0xfb || status == 0xfc);
-    if (note && (flags & SOUND_INTERNAL)) {
-        /* Stock REC records MIDI input: never write SeqAdv notes into it. */
-        uint8_t view[8]; groove_screen_snapshot(view);
-        if (!view[4]) (void)fm1_midi_post(data, bytes);
-    }
+    if (note && (flags & SOUND_INTERNAL)) (void)fm1_midi_post(data, bytes);
     if ((note || realtime) && (flags & SOUND_FORWARD)) {
         if (out_write - out_read >= OUT_QUEUE) { ++out_dropped; return; }
         uint32_t packed = (uint32_t)bytes << 24;

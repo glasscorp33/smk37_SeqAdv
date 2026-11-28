@@ -33,10 +33,11 @@ static float output[FM1_BLOCK_WORDS];
 static int16_t *sample_input;
 static uint8_t *sample_encoded;
 static unsigned sample_frames, sample_bytes;
-extern void groove_screen_snapshot(uint8_t state[8]);
-extern int groove_screen_open(unsigned target);
-extern int groove_screen_preset(unsigned slot);
-extern unsigned groove_screen_preset_position(void);
+/* SeqAdv dedicated firmware (M1.5): the stock screens, project storage,
+ * presets, samples, DX7 library and MIDI router are gone from app/. The
+ * exports below that served them stay, so sdk/Simulator.js (hash-pinned)
+ * keeps working, but they report "not supported" (-1) or neutral values.
+ * The simulator runs SeqAdv from boot, like the device. */
 
 void fm1_web_pause(void) { ++gate; }
 void fm1_web_resume(void) { if (gate) --gate; }
@@ -64,6 +65,9 @@ void fm1_controls_read(struct fm1_controls *value)
         value->battery=controls.battery;
     } else *value = controls;
     memset(controls.encoders, 0, sizeof controls.encoders);
+    /* The stock screen applied the MASTER knob on every pass; the firmware
+     * no longer does (its output stays muted). Keep the simulator audible. */
+    (void)groove_master_update(controls.knob);
 }
 void fm1_led_set(unsigned key, int on) { if (key < sizeof leds) leds[key] = on != 0; }
 /* Track 16-row bands until the browser consumes the next display update. */
@@ -197,9 +201,9 @@ EXPORT("sim_midi_output") unsigned sim_midi_output(void)
     return n | (unsigned)midi_capture[at].port << 8;
 }
 EXPORT("sim_midi_setting") unsigned sim_midi_setting(unsigned track, unsigned parameter)
-{ return track < 8 ? groove_midi_setting(track, parameter) : 0; }
+{ (void)track; (void)parameter; return 0; }
 EXPORT("sim_midi_edit") void sim_midi_edit(unsigned track, unsigned parameter, int delta)
-{ groove_settings_midi(track, parameter, delta); }
+{ (void)track; (void)parameter; (void)delta; }
 
 int fm1_midi_post(const uint8_t *data, size_t bytes)
 {
@@ -239,9 +243,7 @@ EXPORT("sim_boot") void sim_boot(unsigned clear)
     radio_features = FM1_BT_AUDIO | FM1_BT_MIDI;
     radio_role = FM1_BLE_PERIPHERAL;
     fm1_web_init();
-    if (!(clear & 2U)) groove_screen_open(0);
     fm1_web_control();
-    while (groove_samples_status() == 1) groove_samples_poll();
 }
 EXPORT("sim_control") void sim_control(unsigned kind, unsigned index, int value)
 {
@@ -252,14 +254,14 @@ EXPORT("sim_control") void sim_control(unsigned kind, unsigned index, int value)
     } else if (kind == 2 && index < 7 && value >= -127 && value <= 127)
         controls.encoders[index] = (int16_t)value;
     else if (kind == 3 && index == 0 && value >= 0 && value <= 1023) {
-        controls.knob = (uint16_t)value;smk37_master_set((unsigned)value);
+        controls.knob = (uint16_t)value;
     }
     else return;
     fm1_web_control();
 }
 EXPORT("sim_release") void sim_release(void)
 {
-    if(smk37_mode)smk37_controls_release();
+    if(smk37_mode)smk37_controls_panic();   /* SeqAdv: end live notes and held states */
     controls.keys = controls.buttons = 0;
     memset(controls.encoders, 0, sizeof controls.encoders); fm1_web_control();
 }
@@ -270,49 +272,20 @@ EXPORT("sim_smk37") int sim_smk37(unsigned kind,unsigned id,int value)
     smk37_mode=1;smk37_control_event(kind,id,value);fm1_web_control();return 0;
 }
 EXPORT("sim_smk37_state") unsigned sim_smk37_state(void)
-{ return smk37_fader_bank()|(smk37_pad_steps()<<1)|(smk37_mode<<2)|(smk37_shift()<<3)|
-    (smk37_pickup_mask()<<8)|(smk37_master_level()<<16); }
+{ return (smk37_mode<<2)|((unsigned)controls.knob<<16); }
 EXPORT("sim_smk37_session") unsigned sim_smk37_session(unsigned track)
 { return groove_track_role(track)|(groove_midi_input_channel(track)<<8); }
+/* The stock key/pad instrument assignment no longer exists. */
 EXPORT("sim_smk37_instruments") unsigned sim_smk37_instruments(void)
-{
-    unsigned key=smk37_performance_track(0),pad=smk37_performance_track(1);
-    return key|(pad<<3)|(groove_midi_input_channel(key)<<6)|(groove_midi_input_channel(pad)<<10)|
-        ((smk37_performance_octave(0)+2)<<14)|((smk37_performance_octave(1)+2)<<17)|
-        (smk37_pad_focus()<<20)|(smk37_pad_aftertouch()<<21);
-}
+{ return (7U<<3)|(groove_midi_input_channel(0)<<6)|(groove_midi_input_channel(7)<<10)|(2U<<14)|(2U<<17); }
 EXPORT("sim_smk37_pad_labels") const char *sim_smk37_pad_labels(void)
-{
-    static char labels[16][8];
-    static const char *const names[12]={"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
-    unsigned track=smk37_performance_track(1),count=groove_pad_count(track);
-    memset(labels,0,sizeof labels);
-    for(unsigned i=0;i<16;++i) {
-        if(count) {
-            const char *name=i<count?groove_pad_label(track,i):"--";
-            unsigned length=(unsigned)strlen(name);if(length>7)length=7;
-            memcpy(labels[i],name,length);
-        } else {
-            unsigned note=48+i+12*smk37_performance_octave(1);
-            const char *name=names[note%12];unsigned length=(unsigned)strlen(name);
-            memcpy(labels[i],name,length);labels[i][length]=(char)('0'+note/12-1);
-        }
-    }
-    return &labels[0][0];
-}
-EXPORT("sim_smk37_pad_notes") unsigned sim_smk37_pad_notes(void)
-{
-    if(smk37_pad_steps() || smk37_shift())return 0;
-    unsigned notes=0,count=groove_pad_count(smk37_performance_track(1));
-    for(unsigned i=0;i<(count?count:16);++i)
-        if(smk37_screen_pad_key(i)>=27)notes|=1U<<i;
-    return notes;
-}
+{ static char labels[16][8]; return &labels[0][0]; }
+EXPORT("sim_smk37_pad_notes") unsigned sim_smk37_pad_notes(void) { return 0; }
 EXPORT("sim_clear") void sim_clear(void)
 {
     /* Clear project slots and their staging sector, not the sample bank.
      * Keep the monitor setting when restarting the browser instruments. */
-    unsigned level = smk37_mode?smk37_master_level():controls.knob;
+    unsigned level = controls.knob;
     memset(flash, 255, GROOVE_SAMPLE_OFFSET); ++flash_revision;
     sim_boot(0);
     sim_control(3, 0, (int)level);
@@ -322,81 +295,30 @@ EXPORT("sim_panic") void sim_panic(void)
     sim_release(); midi_read = midi_write = midi_reset = 0;
     const uint8_t reset = 255; send(&reset, 1); memset(previous, 0, sizeof previous);
 }
-static void tap(unsigned button) { sim_control(0, button, 1); sim_control(0, button, 0); }
-EXPORT("sim_tap_tempo") void sim_tap_tempo(void)
-{
-    groove_screen_tap(fm1_millis());
-}
-EXPORT("sim_open") int sim_open(unsigned target)
-{
-    sim_release();
-    int result = groove_screen_open(target);
-    fm1_web_control();
-    return result;
-}
-EXPORT("sim_preset") int sim_preset(unsigned slot)
-{
-    /* The panel loader retires Normal keys and retains live Play pitches. */
-    int result = groove_screen_preset(slot);
-    fm1_web_control();
-    return result;
-}
-extern const char *groove_screen_web_knobs(void);
-extern unsigned groove_screen_web_first(void);
-extern int groove_screen_web_step(unsigned step, unsigned toggle);
-extern const void *groove_screen_web_targets(void);
-extern unsigned groove_screen_web_target_count(void), groove_screen_web_context(void), groove_screen_web_mask(void);
-extern int groove_screen_web_adjust(unsigned context, unsigned action, unsigned index, unsigned owner, int delta);
-extern void groove_screen_web_fine(unsigned fine);
-EXPORT("sim_lcd_targets") const void *sim_lcd_targets(void) { return groove_screen_web_targets(); }
-EXPORT("sim_lcd_count") unsigned sim_lcd_count(void) { return groove_screen_web_target_count(); }
-EXPORT("sim_lcd_context") unsigned sim_lcd_context(void) { return groove_screen_web_context(); }
-EXPORT("sim_lcd_mask") unsigned sim_lcd_mask(void) { return groove_screen_web_mask(); }
+EXPORT("sim_tap_tempo") void sim_tap_tempo(void) {}
+EXPORT("sim_open") int sim_open(unsigned target) { (void)target; return -1; }
+EXPORT("sim_preset") int sim_preset(unsigned slot) { (void)slot; return -1; }
+/* No stock LCD hit targets or knob labels. */
+static const uint8_t web_none[128];
+EXPORT("sim_lcd_targets") const void *sim_lcd_targets(void) { return web_none; }
+EXPORT("sim_lcd_count") unsigned sim_lcd_count(void) { return 0; }
+EXPORT("sim_lcd_context") unsigned sim_lcd_context(void) { return 0; }
+EXPORT("sim_lcd_mask") unsigned sim_lcd_mask(void) { return 0; }
 EXPORT("sim_lcd") int sim_lcd(unsigned context, unsigned action, unsigned index, unsigned owner, int delta)
-{
-    int result = groove_screen_web_adjust(context, action, index, owner, delta);
-    if (result < 0) return result;
-    groove_screen_web_fine(1);
-    if (result) sim_control(2, (unsigned)result - 1, delta);
-    else fm1_web_control();
-    groove_screen_web_fine(0);
-    return 0;
-}
-EXPORT("sim_knobs") const char *sim_knobs(void) { return groove_screen_web_knobs(); }
-EXPORT("sim_step_first") unsigned sim_step_first(void) { return groove_screen_web_first(); }
-EXPORT("sim_step") int sim_step(unsigned step, unsigned toggle)
-{
-    sim_release();
-    int result = groove_screen_web_step(step, toggle);
-    fm1_web_control(); return result;
-}
+{ (void)context; (void)action; (void)index; (void)owner; (void)delta; return -1; }
+EXPORT("sim_knobs") const char *sim_knobs(void) { return (const char *)web_none; }
+EXPORT("sim_step_first") unsigned sim_step_first(void) { return 0; }
+EXPORT("sim_step") int sim_step(unsigned step, unsigned toggle) { (void)step; (void)toggle; return -1; }
 EXPORT("sim_project_name") const char *sim_project_name(void)
 {
     static char name[13]; groove_project_name(name); return name;
 }
-EXPORT("sim_preset_position") unsigned sim_preset_position(void) { return groove_screen_preset_position(); }
+EXPORT("sim_preset_position") unsigned sim_preset_position(void) { return 0; }
 EXPORT("sim_project_dirty") unsigned sim_project_dirty(void) { return groove_project_dirty(); }
 EXPORT("sim_edit_revision") uint32_t sim_edit_revision(void) { return groove_edit_revision(); }
-EXPORT("sim_project_revision") uint32_t sim_project_revision(void) { return groove_project_revision(); }
+EXPORT("sim_project_revision") uint32_t sim_project_revision(void) { return 0; }
 EXPORT("sim_count_in") unsigned sim_count_in(void) { return groove_sequence_count_in(); }
-EXPORT("sim_select") int sim_select(unsigned track, unsigned source)
-{
-    if (track >= GROOVE_TRACKS || source > GROOVE_SOURCES) return -1;
-    uint8_t view[8]; groove_screen_snapshot(view);
-    /* Keep FX visible when selecting another track from the web selector. */
-    if (source == GROOVE_SOURCES && view[1] == 10U) {
-        sim_release(); sim_control(2, 0, (int)track - view[0]); return 0;
-    }
-    sim_open(0); groove_screen_snapshot(view);
-    sim_control(2, 0, (int)track - view[0]);
-    if (source < GROOVE_SOURCES) {
-        int delta = (int)source - (int)groove_source_type(track);
-        if (delta) sim_control(2, 3, delta);
-        if (delta) tap(9);
-        if (groove_source_type(track) != source) return -1;
-    }
-    return 0;
-}
+EXPORT("sim_select") int sim_select(unsigned track, unsigned source) { (void)track; (void)source; return -1; }
 EXPORT("sim_block_frames") unsigned sim_block_frames(void) { return FM1_BLOCK_FRAMES; }
 /* Read-only acceptance state; note 255 means the arpeggiator gate is closed. */
 extern unsigned groove_arp_test_note(unsigned track);
@@ -425,7 +347,7 @@ EXPORT("sim_render") const float *sim_render(void)
 }
 EXPORT("sim_state") const uint8_t *sim_state(void)
 {
-    groove_screen_snapshot(state);
+    memset(state, 0, 8);                 /* stock UI snapshot: track, page, cursor... */
     for (unsigned t = 0; t < GROOVE_TRACKS; ++t) {
         struct groove_view v; groove_get_view(t, state[2], &v); unsigned at = 8 + t * 20;
         state[at] = v.type; state[at + 1] = v.program; state[at + 2] = v.volume; state[at + 3] = v.level;
@@ -465,55 +387,19 @@ EXPORT("sim_sample_encode") const uint8_t *sim_sample_encode(void)
     return sample_encoded;
 }
 EXPORT("sim_sample_bytes") unsigned sim_sample_bytes(void) { return sample_bytes; }
-EXPORT("sim_sample_bank") int sim_sample_bank(unsigned bytes)
-{
-    /* Browser worker writes only the sample portion of its private Flash array. */
-    if (bytes < 512 || bytes > GROOVE_SAMPLE_BYTES) return -1;
-    ++flash_revision;
-    groove_fm_library_init();
-    groove_samples_init();
-    while (groove_samples_status() == 1) groove_samples_poll();
-    return groove_samples_status() == 2 ? 0 : -1;
-}
-EXPORT("sim_export") int sim_export(void) { return groove_project_export(file_buffer, sizeof file_buffer); }
-EXPORT("sim_import") int sim_import(unsigned bytes) { return groove_project_import(file_buffer, bytes); }
-EXPORT("sim_library_read") int sim_library_read(unsigned bank) { return groove_fm_library_read(bank,file_buffer); }
-EXPORT("sim_library_write") int sim_library_write(unsigned bank) { return groove_fm_library_write(bank,file_buffer); }
-EXPORT("sim_factory_name") const char *sim_factory_name(unsigned index) { return groove_factory_name(index); }
-EXPORT("sim_factory_project") int sim_factory_project(unsigned index)
-{
-    struct groove_project *p = groove_project_scratch();
-    int r = groove_factory_build(index, p);
-    if (!r) {
-        memcpy(file_buffer, p, sizeof *p);
-        uint8_t *tail = file_buffer + sizeof *p;
-        memset(tail, 0, GROOVE_TUNING_BLOCK_BYTES);
-        memcpy(tail, "FM1T", 4);
-        uint32_t crc = ~groove_crc32(~0U, tail, GROOVE_TUNING_BLOCK_BYTES - 4);
-        memcpy(tail + GROOVE_TUNING_BLOCK_BYTES - 4, &crc, sizeof crc);
-    }
-    return r;
-}
-EXPORT("sim_patch_export") int sim_patch_export(void)
-{ uint8_t v[8]; groove_screen_snapshot(v); return groove_fm_copy(v[0], file_buffer, NULL); }
-EXPORT("sim_patch_import") int sim_patch_import(void)
-{ uint8_t v[8]; groove_screen_snapshot(v); return groove_fm_import(v[0], file_buffer); }
-EXPORT("sim_timbre_export") int sim_timbre_export(void)
-{ uint8_t v[8]; groove_screen_snapshot(v); return groove_timbre_export(v[0], file_buffer, sizeof file_buffer); }
-EXPORT("sim_timbre_import") int sim_timbre_import(void)
-{ uint8_t v[8]; groove_screen_snapshot(v); return groove_timbre_import(v[0], file_buffer, sizeof(struct groove_preset)); }
+EXPORT("sim_sample_bank") int sim_sample_bank(unsigned bytes) { (void)bytes; return -1; }
+EXPORT("sim_export") int sim_export(void) { return -1; }
+EXPORT("sim_import") int sim_import(unsigned bytes) { (void)bytes; return -1; }
+EXPORT("sim_library_read") int sim_library_read(unsigned bank) { (void)bank; return -1; }
+EXPORT("sim_library_write") int sim_library_write(unsigned bank) { (void)bank; return -1; }
+EXPORT("sim_factory_name") const char *sim_factory_name(unsigned index) { (void)index; return NULL; }
+EXPORT("sim_factory_project") int sim_factory_project(unsigned index) { (void)index; return -1; }
+EXPORT("sim_patch_export") int sim_patch_export(void) { return -1; }
+EXPORT("sim_patch_import") int sim_patch_import(void) { return -1; }
+EXPORT("sim_timbre_export") int sim_timbre_export(void) { return -1; }
+EXPORT("sim_timbre_import") int sim_timbre_import(void) { return -1; }
 EXPORT("sim_library_load") int sim_library_load(unsigned track, unsigned program)
-{
-    uint8_t v[8]; groove_screen_snapshot(v);
-    if (track != v[0] || program >= FM1_FM_PROGRAMS || groove_source_type(track) != GROOVE_DX7) return -1;
-    struct groove_preset tone;
-    int r = groove_timbre_export(track, (uint8_t *)&tone, sizeof tone);
-    if (r) return r;
-    tone.program = (uint8_t)program; tone.modified = 0;
-    memset(&tone.controls, 0, sizeof tone.controls); tone.controls.envelope[2] = 100;
-    groove_fm_program(tone.data, program);
-    return groove_timbre_import(track, (uint8_t *)&tone, sizeof tone);
-}
+{ (void)track; (void)program; return -1; }
 EXPORT("sim_midi_from") int sim_midi_from(unsigned source, unsigned bytes)
 {
     if (source >= 3 || !bytes || bytes > 1024) return -1;

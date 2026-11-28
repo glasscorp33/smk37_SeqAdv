@@ -17,16 +17,16 @@ Project-owned public APP sources: [GPLv3 with the SMK37 SDK linking exception](L
 | JieLi SDK material | Identified AC79 SDK material retains its upstream terms; see SDK notices below. |
 | APP / open web engine tuning | Incorporates contributions by [Vikram Rojo (PR #2)](https://github.com/m-vave/fm1_open/pull/2), with FM1 integration changes (2026-10-17). Original file licenses and notices are retained. |
 | Configuration resource | `sdk/tools/pack/cfg_tool.bin`, identical to the file in the identified official JieLi Apache-2.0 SDK distribution; see below. |
-| Factory DX7 voice data | `app/factory_dx7.inc` and its lossless packed form `app/factory_dx7_packed.inc`, extracted from the FM1 recovery resource; original notice and modifications below. |
+| Factory DX7 voice data | `web/engine/factory_dx7.inc` and its lossless packed form `web/engine/factory_dx7_packed.inc` (browser simulator only since SeqAdv M1.5; the firmware no longer contains them), extracted from the FM1 recovery resource; original notice and modifications below. |
 | Boot/update resources | `sdk/tools/pack/uboot.boot`, `ota.bin`, `boot-config.bin`, Apache-2.0; see the resource terms below. |
 
 Company-authored FM1 and SMK37 modifications, FX, arrangements and synthesized demo samples: Copyright (c) 2026 珠海笙科智能科技有限公司 (M-VAVE). Product names identify compatible formats; no upstream endorsement is implied.
 
 ## Factory DX7 voice resource
 
-`app/factory_dx7.inc` contains 128 DX7-format presets extracted from the [FM1 OPEN](https://github.com/m-vave/fm1_open) resource `FM-1_015.fwsc`. Its upstream resource notice is retained below. M-VAVE notices apply to contributions it owns or is authorized to license.
+`web/engine/factory_dx7.inc` contains 128 DX7-format presets extracted from the [FM1 OPEN](https://github.com/m-vave/fm1_open) resource `FM-1_015.fwsc`. Its upstream resource notice is retained below. M-VAVE notices apply to contributions it owns or is authorized to license.
 
-Modified by M-VAVE, 2026: retain all 128 names and positions; clamp twelve out-of-range values in eleven voices to standard DX7 limits. `app/factory_dx7_packed.inc` is a lossless packed form.
+Modified by M-VAVE, 2026: retain all 128 names and positions; clamp twelve out-of-range values in eleven voices to standard DX7 limits. `web/engine/factory_dx7_packed.inc` is a lossless packed form.
 
 ## Binary SDK
 

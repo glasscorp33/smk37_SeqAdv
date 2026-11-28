@@ -7,7 +7,7 @@ parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--check',action='store_true')
 args=parser.parse_args()
 root=Path(__file__).resolve().parents[1]
-raw=bytes(int(v,16) for v in re.findall(r'0x([0-9a-f]{2})',(root/'app/factory_dx7.inc').read_text()))
+raw=bytes(int(v,16) for v in re.findall(r'0x([0-9a-f]{2})',(root/'web/engine/factory_dx7.inc').read_text()))
 assert hashlib.sha256(raw).hexdigest()=='7f097473ecf71d93bd0d4f786d34d90871b70e980bc77a294c7b0da0274c23db'
 order=[field+17*op for field in range(17) for op in range(6)]+list(range(102,128))
 voices=[[raw[i+k] for k in order] for i in range(0,len(raw),128)]
@@ -47,7 +47,7 @@ text+=f'enum {{ FACTORY_STACK = {max(depth)+1} }};\n'
 text+=array('factory_pairs',[v for pair in pairs for v in pair],'uint8_t')
 text+=array('factory_offsets',offsets,'uint16_t')
 text+=array('factory_tokens',packed,'uint8_t')
-target=root/'app/factory_dx7_packed.inc'
+target=root/'web/engine/factory_dx7_packed.inc'
 if args.check:assert target.read_text()==text,'Regenerate factory_dx7_packed.inc'
 else:target.write_text(text,encoding='utf-8',newline='\n')
 print(f'PASS 128 voices: {len(raw)} -> {len(packed)+len(offsets)*2+len(pairs)*2} ROM bytes; decode stack {max(depth)+1} bytes; exact roundtrip')
