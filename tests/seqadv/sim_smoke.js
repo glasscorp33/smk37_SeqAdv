@@ -156,3 +156,19 @@ check(pixels().subarray(4 * 240, 18 * 240).some(v => v), 'SeqAdv screen drawn');
   check(writes.every(r => r && r[0] === 71), 'installer: sample/project writes and saves refused (71)');
   c.sim_midi_capture(0);
 }
+
+// Hardware report 2026-11-28: SEQ, SEQ PLAY, then PARA left the pads in STEP
+// mode with both SEQ and PARA lit. PARA, SEQ and PATCH are one mode at a time.
+{
+  const PATCH = 12;
+  event(BUTTON, PARA, 1); event(BUTTON, PARA, 0);
+  tap(BUTTON, SEQ); tap(BUTTON, PLAY); render(0.2);
+  event(BUTTON, PARA, 1); event(BUTTON, PARA, 0); render(0.1);
+  check(leds()[LED.PARA] === 1 && !leds()[LED.SEQ] && /^T\d/.test(padLabel(0)),
+    `PARA from SEQ: track pads back ("${padLabel(0)}"), PARA lit, SEQ off`);
+  tap(BUTTON, PATCH); render(0.05);
+  check(leds()[LED.PATCH] === 1 && !leds()[LED.PARA] && !leds()[LED.SEQ], 'PATCH: only PATCH lit');
+  event(BUTTON, PARA, 1); event(BUTTON, PARA, 0); render(0.05);
+  check(leds()[LED.PARA] === 1 && !leds()[LED.PATCH] && /^T\d/.test(padLabel(0)), 'PARA from PATCH: track pads, only PARA lit');
+  tap(BUTTON, PLAY); render(0.05);
+}

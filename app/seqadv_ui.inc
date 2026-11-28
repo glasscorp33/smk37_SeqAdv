@@ -461,10 +461,15 @@ static void sq_button(unsigned id, int value)
         else { sq.pads = SQ_PADS_STEP; sq.screen = SQ_SCREEN_STEPS; }
         sq.sticky = 0; sq.pad_held = SQ_NONE;
         break;
-    case SQ_BTN_PARA: sq.screen = SQ_SCREEN_TRACK; break;
+    /* One mode at a time (hardware test 2026-11-28): PARA is the home mode,
+     * TRACK screen with the track pads; it also leaves SEQ and PATCH. */
+    case SQ_BTN_PARA:
+        sq.pads = SQ_PADS_TRACK; sq.screen = SQ_SCREEN_TRACK;
+        sq.sticky = 0; sq.pad_held = SQ_NONE;
+        break;
     case SQ_BTN_PATCH:
-        if (sq.pads == SQ_PADS_PLAY) sq.pads = SQ_PADS_TRACK;
-        else { sq.pads = SQ_PADS_PLAY; if (sq.screen == SQ_SCREEN_STEPS) sq.screen = SQ_SCREEN_TRACK; }
+        sq.pads = sq.pads == SQ_PADS_PLAY ? SQ_PADS_TRACK : SQ_PADS_PLAY;
+        sq.screen = SQ_SCREEN_TRACK;
         sq.sticky = 0; sq.pad_held = SQ_NONE;
         break;
     case SQ_BTN_GLOBE: {
@@ -581,7 +586,7 @@ static void sq_leds(void)
     if (sq.rec) want |= 1U << SQ_LED_REC;
     if (sq.pads == SQ_PADS_STEP) want |= 1U << SQ_LED_SEQ;
     if (sq.pads == SQ_PADS_PLAY) want |= 1U << SQ_LED_PATCH;
-    if (sq.screen == SQ_SCREEN_TRACK) want |= 1U << SQ_LED_PARA;
+    if (sq.screen == SQ_SCREEN_TRACK && sq.pads == SQ_PADS_TRACK) want |= 1U << SQ_LED_PARA;
     if (sq.screen == SQ_SCREEN_MENU) want |= 1U << SQ_LED_GLOBE;
     uint32_t changed = sq.leds == ~0U ? 0x3fffU : want ^ sq.leds;     /* ~0: not written yet */
     for (unsigned i = 0; i < 14; ++i)
