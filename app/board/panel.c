@@ -32,13 +32,6 @@ void fm1_controls_read(struct fm1_controls *state)
         unsigned on=key<27 && (virtual_leds&(1U<<key));
         smk37_rgb_set(i,smk37_pad_color(i,on));
     }
-    /* Hardware test 2026-11-28 (M2): after some pad changes the whole pad
-     * chain showed wrong colours until the next change. Resend the full
-     * frame every 200 ms so any garbled frame is replaced at once. The frame
-     * is 420 bytes (about 0.5 ms of SPI) and is only sent when the LCD DMA
-     * is idle, after the control pass has sent its due MIDI. */
-    static uint32_t rgb_refresh;
-    if((uint32_t)(fm1_millis()-rgb_refresh)>=200) {rgb_refresh=fm1_millis();rgb_dirty=0xffff;}
     smk37_rgb_service();
 }
 void fm1_led_set(unsigned key,int on)
