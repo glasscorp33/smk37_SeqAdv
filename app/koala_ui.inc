@@ -56,7 +56,7 @@ static const char *const kp_out_names[KP_OUTS] = {"ALL", "USB", "BLE", "USB+BLE"
 
 static struct {
     /* Settings (setup page, GLOBE). */
-    uint8_t pad_channel, key_channel, base, order, bank_cc, velocity, out, knob_rel;
+    uint8_t pad_channel, key_channel, base, order, bank_cc, velocity, out, knob_rel, sense;
     /* State. */
     uint8_t bank, knob_bank, fader_bank, setup, shift, shift_used;
     int8_t octave;
@@ -88,6 +88,33 @@ static void kp_send3(unsigned ports, unsigned status, unsigned a, unsigned b)
     kp_send(ports, m, 3);
 }
 static unsigned kp_ports(void) { return kp_out_ports[kp.out % KP_OUTS]; }
+
+/* Pad velocity (K6). The scanner's own curve is steep: a medium hit gives
+ * about 20-40 (peak 512 of 1023 -> 23). SOFT lifts it (square root:
+ * 23 -> 54, 67 -> 92), LINEAR keeps it, HARD lowers it, FIX sends a fixed
+ * value. */
+enum { KP_VEL_SOFT, KP_VEL_LINEAR, KP_VEL_HARD, KP_VEL_FIX127, KP_VEL_FIX100, KP_VEL_FIX64, KP_VELS };
+static const char *const kp_vel_names[KP_VELS] = {"SOFT", "LINEAR", "HARD", "FIX 127", "FIX 100", "FIX 64"};
+static unsigned kp_velocity(unsigned v)
+{
+    if (v > 127U) v = 127U;
+    if (!v) v = 1;
+    switch (kp.velocity) {
+    case KP_VEL_SOFT: { unsigned x = v * 127U, r = 0; while ((r + 1U) * (r + 1U) <= x) ++r; return r; }
+    case KP_VEL_HARD: { unsigned h = v * v / 127U; return h ? h : 1U; }
+    case KP_VEL_FIX127: return 127;
+    case KP_VEL_FIX100: return 100;
+    case KP_VEL_FIX64: return 64;
+    default: return v;
+    }
+}
+/* Pad sensitivity (K8): 1 = the scanner's stock thresholds, 4 = lightest. */
+static void kp_apply_sense(void)
+{
+#ifndef FM1_OPEN_WEB
+    smk37_pad_sense(kp.sense);
+#endif
+}
 static void kp_cc(unsigned channel, unsigned cc, unsigned value)
 {
     kp_send3(kp_ports(), 0xB0U | channel, cc, value);
@@ -138,8 +165,7 @@ static void kp_pad(unsigned pad, unsigned velocity)
     if (!velocity) return;
     unsigned note = kp_pad_note(pad);
     if (note > 127U) return;
-    if (kp.velocity) velocity = kp.velocity;
-    if (velocity > 127U) velocity = 127U;
+    velocity = kp_velocity(velocity);
     kp_send3(kp_ports(), 0x90U | kp.pad_channel, note, velocity);
     kp.pad_note[pad] = (uint8_t)note; kp.pad_channel_on[pad] = kp.pad_channel; kp.pad_ports[pad] = (uint8_t)kp_ports();
     kp.last_pad = (uint8_t)pad; kp.last_note = (uint8_t)note; kp.last_velocity = (uint8_t)velocity;
@@ -161,16 +187,17 @@ static int kp_wrap(int value, int count) { return ((value % count) + count) % co
 /* Setup page: each knob changes one setting. */
 static void kp_setting(unsigned knob, int delta)
 {
-    if (kp.shift && (knob == 2 || knob == 5)) delta *= 8;   /* SHIFT: coarse for note and velocity */
+    if (kp.shift && knob == 2) delta *= 8;                  /* SHIFT + K3: 8 notes at a time */
+    if (kp.shift && knob == 7) { kp.knob_rel = (uint8_t)kp_wrap(kp.knob_rel + delta, 2); return; }
     switch (knob) {
     case 0: kp.pad_channel = (uint8_t)kp_clamp(kp.pad_channel + delta, 0, 15); break;
     case 1: kp.key_channel = (uint8_t)kp_clamp(kp.key_channel + delta, 0, 15); break;
     case 2: kp.base = (uint8_t)kp_clamp(kp.base + delta, 0, 127); break;
     case 3: kp.order = (uint8_t)kp_wrap(kp.order + delta, KP_ORDERS); break;
     case 4: kp.bank_cc = (uint8_t)kp_wrap(kp.bank_cc + delta, 2); if (kp.bank_cc) kp.bank = 0; break;
-    case 5: kp.velocity = (uint8_t)kp_clamp(kp.velocity + delta, 0, 127); break;   /* 0 = from the pad */
+    case 5: kp.velocity = (uint8_t)kp_wrap(kp.velocity + delta, KP_VELS); break;
     case 6: kp.out = (uint8_t)kp_wrap(kp.out + delta, KP_OUTS); break;
-    case 7: kp.knob_rel = (uint8_t)kp_wrap(kp.knob_rel + delta, 2); break;
+    case 7: kp.sense = (uint8_t)kp_clamp(kp.sense + delta, 1, 4); kp_apply_sense(); break;
     }
 }
 static void kp_knob(unsigned knob, int delta)
@@ -243,6 +270,7 @@ static void sq_boot(void)
 {
     memset(&kp, 0, sizeof kp);
     kp.pad_channel = 0; kp.key_channel = 1; kp.base = 36;
+    kp.velocity = KP_VEL_SOFT; kp.sense = 2; kp_apply_sense();
     memset(kp.pad_note, KP_NONE, sizeof kp.pad_note);
     memset(kp.key_note, KP_NONE, sizeof kp.key_note);
     memset(kp.knob_value, 64, sizeof kp.knob_value);
@@ -393,11 +421,10 @@ static void kp_text_setup(char text[KP_LINES][KP_TEXT])
     p = kp_put(text[3], "K3 1ST NOTE  "); kp_number(p, kp.base, 3);
     p = kp_put(text[4], "K4 ORDER     "); kp_put(p, kp_order_names[kp.order % KP_ORDERS]);
     p = kp_put(text[5], "K5 < >       "); kp_put(p, kp.bank_cc ? "CC 14/15" : "NOTES");
-    p = kp_put(text[6], "K6 VELOCITY  ");
-    if (kp.velocity) kp_number(p, kp.velocity, 3); else kp_put(p, "PAD");
+    p = kp_put(text[6], "K6 VELOCITY  "); kp_put(p, kp_vel_names[kp.velocity % KP_VELS]);
     p = kp_put(text[7], "K7 OUT       "); kp_put(p, kp_out_names[kp.out % KP_OUTS]);
-    p = kp_put(text[8], "K8 KNOBS     "); kp_put(p, kp.knob_rel ? "REL" : "ABS");
-    kp_put(text[9], "");
+    p = kp_put(text[8], "K8 PAD SENSE "); kp_number(p, kp.sense, 1);
+    p = kp_put(text[9], "S+K8 KNOBS   "); kp_put(p, kp.knob_rel ? "REL" : "ABS");
     kp_put(text[10], "IN KOALA: MIDI CH");
     p = kp_put(text[11], "= "); p = kp_number(p, kp.pad_channel + 1L, 1);
     p = kp_put(p, ", NOTE OFFSET "); kp_number(p, kp.base, 1);

@@ -12,6 +12,8 @@ void smk37_controls_panic(void);
 /* Used by app/board/panel.c for the mode LEDs and the pad colours. */
 unsigned smk37_fader_bank(void);
 unsigned smk37_knob_led(void);       /* KNOB BANK LED (panel.c slot 0) */
+/* Pad hit sensitivity 1 (stock) .. 4 (lightest), app/board/scan.c. */
+void smk37_pad_sense(unsigned level);
 unsigned smk37_pad_steps(void);
 unsigned smk37_pad_focus(void);
 unsigned smk37_screen_pad_key(unsigned pad);

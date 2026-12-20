@@ -2,11 +2,16 @@
 
 Branch `koala-pad` (from `m2-dedicated`, the M1.5 dedicated firmware). For
 Michael's second SMK-37 Elite. No sequencer, no MIDI clock: a plain MIDI
-controller for Koala Sampler on the iPad. Version 0.2 (0.1: first build).
+controller for Koala Sampler on the iPad. Version 0.3 (0.1: first build).
 
 0.2: pad order KOALA (default) matches Koala's 2 x 8 pad screen without
 MIDI learn; the installer page's post-update sample check is answered
 (transfer.c from `m2-tracks`).
+
+0.3: pad sensitivity (K8, levels 1-4, lower hit thresholds in the panel
+scanner) and velocity curves (K6: SOFT default, LINEAR, HARD, fixed 127 /
+100 / 64). Light taps did not register at all with the stock thresholds
+(tested 2026-12-20).
 
 ## Why the pads did not all work
 
@@ -24,10 +29,10 @@ on the device; defaults below.
 
 | Control | Sends |
 |---|---|
-| Pads 1-16 | Note on/off, **channel 1**. Bank A: notes 36-51, B 52-67, C 68-83, D 84-99. Velocity from the pad (or fixed, K6). Order: see K4. |
+| Pads 1-16 | Note on/off, **channel 1**. Bank A: notes 36-51, B 52-67, C 68-83, D 84-99. Velocity through the K6 curve. Order: see K4. |
 | `<` / `>` | Pad bank A-D (shifts the pad notes by 16), shown by the pad colour: A green, B blue, C orange, D purple. The pad sending the bank's first note is the brighter pad. With K5 = CC: the notes stay on bank A and `<` / `>` send CC 14 / 15 (127 down, 0 up) for Koala's bank buttons. |
 | Keys | Note on/off, **channel 2**. Lowest key = C3 (48). OCTAVE- / OCTAVE+ shift by an octave (-3..+3); their LED shows the direction. |
-| Knobs K1-K8 | CC 20-27 (knob bank 1), CC 102-109 (bank 2), channel 1. Absolute 0-127, starting at 64; SHIFT + knob = 8 steps per detent. K8 in setup switches to relative (64 +/- detents). |
+| Knobs K1-K8 | CC 20-27 (knob bank 1), CC 102-109 (bank 2), channel 1. Absolute 0-127, starting at 64; SHIFT + knob = 8 steps per detent. SHIFT + K8 in setup switches to relative (64 +/- detents). |
 | KNOB BANK | Tap: knob bank 1 / 2 (LED on = bank 2). Hold: SHIFT. |
 | Faders F1-F4 | CC 16-19 (fader bank 1), CC 85-88 (bank 2), channel 1. Nothing is sent for the position read at power-on. |
 | FADER BANK | Fader bank 1 / 2 (LED on = bank 2). |
@@ -64,9 +69,17 @@ in 0.1; the defaults match the Koala setup below).
 | K3 | First pad note (SHIFT: 8 at a time) | 36 |
 | K4 | Pad order: KOALA, TOP, BOTTOM (below) | KOALA |
 | K5 | `<` / `>`: NOTES (pad banks) or CC 14/15 | NOTES |
-| K6 | Velocity: PAD or fixed 1-127 (SHIFT: 8 at a time) | PAD |
+| K6 | Velocity: SOFT, LINEAR, HARD, FIX 127, FIX 100, FIX 64 | SOFT |
 | K7 | Output: ALL, USB, BLE, USB+BLE, DIN | ALL |
-| K8 | Knobs ABS / REL | ABS |
+| K8 | Pad sensitivity 1 (stock) - 4 (lightest) | 2 |
+| SHIFT + K8 | Knobs ABS / REL | ABS |
+
+Pad sensitivity lowers the two thresholds of the panel scanner
+(`app/board/scan.c`, 10-bit pad ADC): the level where a hit starts being
+tracked (300 / 240 / 180 / 130) and the peak a fast hit must reach (512 /
+400 / 300 / 220). Too low can double-trigger or fire a neighbouring pad.
+Velocity: the scanner's curve is steep (a medium hit gives about 20-40);
+SOFT is the square root (23 -> 54, 67 -> 92).
 
 ### Pad order (K4), bank A
 
@@ -116,6 +129,8 @@ last CC, output, and the last raw panel event (for checking a control).
   `m2-tracks` (30c0d15): a 0x00 byte with the LCD deselected before the LED
   frame, and 300 us between frames. Without it about every second pad
   colour change showed shifted colours on M2.
+- `app/board/scan.c`: the pad hit thresholds (300, 512) became variables
+  set by `smk37_pad_sense(level)`; level 1 keeps the stock values.
 - `app/transfer.c`: from `m2-tracks`, answers the installer's
   post-update library/sample check (status ready, empty bank) so the page
   finishes cleanly; every other library command gets an error, nothing
