@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception
  * Physical controls of the Pro/Elite panel, SeqAdv dedicated firmware.
  * The scanner (app/board/scan.c) reports every key, pad, button, encoder,
- * pedal and fader as an event; all of them go to SeqAdv (seqadv_ui.inc).
+ * pedal and fader as an event; all of them go to the UI (koala_ui.inc on
+ * the koala-pad branch; the names stay those of SeqAdv).
  * The stock instrument receives no panel input, so it never plays. */
 #include "smk37_controls.h"
 #include <string.h>
@@ -9,6 +10,8 @@
 void seqadv_event(unsigned kind, unsigned id, int value);
 void seqadv_panic(void);
 uint32_t seqadv_pad_color(unsigned pad);
+unsigned seqadv_fader_bank(void);
+unsigned seqadv_knob_led(void);
 
 void smk37_controls_reset(void) {}
 void smk37_control_event(unsigned kind, unsigned id, int value) { seqadv_event(kind, id, value); }
@@ -17,7 +20,8 @@ void smk37_controls_snapshot(struct fm1_controls *out) { memset(out, 0, sizeof *
 /* The scanner's event queue overflowed; releases may have been lost. */
 void smk37_controls_panic(void) { seqadv_panic(); }
 /* Panel LEDs and pad colours (app/board/panel.c). */
-unsigned smk37_fader_bank(void) { return 0; }
+unsigned smk37_fader_bank(void) { return seqadv_fader_bank(); }
+unsigned smk37_knob_led(void) { return seqadv_knob_led(); }
 unsigned smk37_pad_steps(void) { return 0; }
 unsigned smk37_pad_focus(void) { return 0; }
 unsigned smk37_screen_pad_key(unsigned pad) { (void)pad; return 255; }

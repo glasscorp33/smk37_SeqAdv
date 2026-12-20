@@ -19,10 +19,13 @@ void fm1_controls_read(struct fm1_controls *state)
 {
     smk37_scan_read();smk37_controls_snapshot(state);
     state->battery=smk37_battery_adc();
-    unsigned bank=smk37_fader_bank(),pad=smk37_pad_steps()||smk37_pad_focus();
-    unsigned modes=bank|(pad<<1),changed=led_modes==~0U?3:modes^led_modes;
+    /* LED slots follow the raw button IDs (scan.c led_map): 0 KNOB BANK,
+     * 1 FADER BANK, 7 NOTE REPEAT. Only changes are written. */
+    unsigned bank=smk37_fader_bank()!=0,pad=smk37_pad_steps()||smk37_pad_focus(),knob=smk37_knob_led()!=0;
+    unsigned modes=bank|(pad<<1)|(knob<<2),changed=led_modes==~0U?7:modes^led_modes;
     if(changed&1)smk37_led(1,bank);
     if(changed&2)smk37_led(7,pad);
+    if(changed&4)smk37_led(0,knob);
     led_modes=modes;
     for(unsigned i=0;i<16;++i) {
         unsigned key=smk37_screen_pad_key(i);
@@ -48,9 +51,20 @@ void smk37_rgb_set(unsigned id,unsigned rgb)
 {
     if(rgb_colors[id]!=rgb){rgb_colors[id]=rgb;rgb_dirty|=1U<<id;}
 }
+/* Pad LED frames: a WS2812 chain fed by SPI1 while IOMAP CON1 bit 4 routes
+ * SPI1 to the LED pin, one SPI byte per LED bit. SPI1's data output keeps
+ * the level of the last bit it shifted for the LCD; when that was 1 the
+ * chain saw a short high pulse as a first data bit and every LED showed its
+ * neighbour's colour shifted by one bit (M2 hardware test, 2026-11-28).
+ * Taken from m2-tracks (30c0d15): shift one 0x00 byte with the LCD
+ * deselected before routing, and keep 300 us of low line between frames
+ * (WS2812 latch). */
+static uint32_t rgb_end;
+static unsigned rgb_sent;
 void smk37_rgb_service(void)
 {
     if(!rgb_dirty || fm1_screen_pending())return;
+    if(rgb_sent && fm1_device_ticks()-rgb_end<24U*300U)return;
     static const uint32_t nibble[16]={
         0xc0c0c0c0,0xf0c0c0c0,0xc0f0c0c0,0xf0f0c0c0,
         0xc0c0f0c0,0xf0c0f0c0,0xc0f0f0c0,0xf0f0f0c0,
@@ -65,10 +79,11 @@ void smk37_rgb_service(void)
         }
     }
     /* One task owns SPI1: finish LCD, keep CS high during RGB DMA, restore. */
-    fm1_lcd_deselect();JL_IOMAP->CON1|=BIT(4);JL_SPI1->BAUD=8;
+    fm1_lcd_idle_byte(0x00);JL_IOMAP->CON1|=BIT(4);JL_SPI1->BAUD=8;
     JL_SPI1->CON|=BIT(14);fm1_device_fence();
     JL_SPI1->ADR=(uint32_t)(uintptr_t)rgb_buffer;JL_SPI1->CNT=sizeof rgb_buffer;
     uint32_t errors=fm1_lcd_timeouts;fm1_lcd_wait();
     JL_IOMAP->CON1&=~BIT(4);JL_SPI1->BAUD=4;
+    fm1_lcd_last=0;rgb_end=fm1_device_ticks();rgb_sent=1;   /* every LED bit ends low */
     if(errors==fm1_lcd_timeouts)rgb_dirty=0;
 }

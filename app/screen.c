@@ -8,8 +8,9 @@
  *   - the two-pass dirty-band renderer: paint_fill, text, paint_changed,
  *     paint_flush (see the comment above paint_changed). Nothing calls it
  *     yet, so the compiler drops it from the firmware; it costs no Flash.
- * SeqAdv itself (mode, controls, screen rows, diagnostics) is in
- * seqadv_ui.inc, included at the end. */
+ * On the koala-pad branch the UI is KoalaPad (app/koala_ui.inc, a MIDI
+ * controller for Koala Sampler), included at the end in place of SeqAdv's
+ * seqadv_ui.inc. */
 #include "instrument.h"
 #include "smk37_controls.h"
 #include <string.h>
@@ -237,4 +238,4 @@ void groove_screen_control(void)
     sq_phase(0, started);
 }
 
-#include "seqadv_ui.inc"
+#include "koala_ui.inc"   /* koala-pad branch: KoalaPad controller instead of SeqAdv */

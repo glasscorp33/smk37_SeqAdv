@@ -118,6 +118,11 @@ jobs:
           cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
             -Iapp tests/seqadv/test_seq.c app/seqadv_seq.c -o test_seq_sanitized
           ./test_seq_sanitized
+      - name: Build and run tests/koala (KoalaPad controller, with ASan/UBSan)
+        run: |
+          cc -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DFM1_OPEN_WEB -DFM1_HOST_TEST -Isdk/include -Iapp -Iapp/synth tests/koala/test_koala.c app/smk37_controls.c -o test_koala
+          ./test_koala
 
   simulator:
     name: Browser simulator
@@ -131,8 +136,8 @@ jobs:
       - name: Build the browser preview (downloads and verifies WASI SDK 27 on first use)
         shell: powershell
         run: ./tools/Build-Web.ps1 -LocalPreview
-      - name: Headless check that the simulator boots into SeqAdv, plays MIDI and sound
-        run: node tests/seqadv/sim_smoke.js build/web/simulator.wasm
+      - name: Headless check that the simulator boots into KoalaPad and sends pad and key notes
+        run: node tests/koala/sim_smoke.js build/web/simulator.wasm
       - uses: actions/upload-artifact@v4
         with:
           name: smk37-simulator
