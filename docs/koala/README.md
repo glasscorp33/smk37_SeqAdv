@@ -2,8 +2,11 @@
 
 Branch `koala-pad` (from `m2-dedicated`, the M1.5 dedicated firmware). For
 Michael's second SMK-37 Elite. No sequencer, no MIDI clock: a plain MIDI
-controller for Koala Sampler on the iPad. Version 0.1, made to be used now
-and polished later.
+controller for Koala Sampler on the iPad. Version 0.2 (0.1: first build).
+
+0.2: pad order KOALA (default) matches Koala's 2 x 8 pad screen without
+MIDI learn; the installer page's post-update sample check is answered
+(transfer.c from `m2-tracks`).
 
 ## Why the pads did not all work
 
@@ -21,8 +24,8 @@ on the device; defaults below.
 
 | Control | Sends |
 |---|---|
-| Pads 1-16 | Note on/off, **channel 1**. Bank A: notes 36-51, B 52-67, C 68-83, D 84-99. Velocity from the pad (or fixed, K6). |
-| `<` / `>` | Pad bank A-D (shifts the pad notes by 16), shown by the pad colour: A green, B blue, C orange, D purple. Koala's pad 1 of the bank is the brighter pad. With K5 = CC: the notes stay on bank A and `<` / `>` send CC 14 / 15 (127 down, 0 up) for Koala's bank buttons. |
+| Pads 1-16 | Note on/off, **channel 1**. Bank A: notes 36-51, B 52-67, C 68-83, D 84-99. Velocity from the pad (or fixed, K6). Order: see K4. |
+| `<` / `>` | Pad bank A-D (shifts the pad notes by 16), shown by the pad colour: A green, B blue, C orange, D purple. The pad sending the bank's first note is the brighter pad. With K5 = CC: the notes stay on bank A and `<` / `>` send CC 14 / 15 (127 down, 0 up) for Koala's bank buttons. |
 | Keys | Note on/off, **channel 2**. Lowest key = C3 (48). OCTAVE- / OCTAVE+ shift by an octave (-3..+3); their LED shows the direction. |
 | Knobs K1-K8 | CC 20-27 (knob bank 1), CC 102-109 (bank 2), channel 1. Absolute 0-127, starting at 64; SHIFT + knob = 8 steps per detent. K8 in setup switches to relative (64 +/- detents). |
 | KNOB BANK | Tap: knob bank 1 / 2 (LED on = bank 2). Hold: SHIFT. |
@@ -59,11 +62,24 @@ in 0.1; the defaults match the Koala setup below).
 | K1 | Pad channel | 1 |
 | K2 | Key channel | 2 |
 | K3 | First pad note (SHIFT: 8 at a time) | 36 |
-| K4 | Pad 1 = top-left or bottom-left | TOP |
+| K4 | Pad order: KOALA, TOP, BOTTOM (below) | KOALA |
 | K5 | `<` / `>`: NOTES (pad banks) or CC 14/15 | NOTES |
 | K6 | Velocity: PAD or fixed 1-127 (SHIFT: 8 at a time) | PAD |
 | K7 | Output: ALL, USB, BLE, USB+BLE, DIN | ALL |
 | K8 | Knobs ABS / REL | ABS |
+
+### Pad order (K4), bank A
+
+KOALA follows Koala's own numbering (a 4 x 4 grid counted from its bottom
+row, drawn as 2 rows of 8: grid rows 3 | 2 on top, 1 | 0 below):
+
+| SMK pads | 1-4 | 5-8 |
+|---|---|---|
+| Top row | 48-51 | 44-47 |
+| Bottom row | 40-43 | 36-39 |
+
+TOP: top row 36-43, bottom row 44-51. BOTTOM: bottom row 36-43, top row
+44-51. With MIDI learn the order does not matter.
 
 ## Koala settings
 
@@ -76,7 +92,7 @@ in 0.1; the defaults match the Koala setup below).
 - Enable MIDI velocity: on, if wanted
 
 Hit pad 1 on the SMK: Koala's pad 1 of bank A must play. If the rows come
-out swapped (Koala's pad numbering depends on its layout), change K4.
+out wrong (Koala's pad numbering depends on its layout), change K4.
 
 **Full way: MIDI learn.** Use MIDI mapping **on** (this replaces the note
 offset), then Map MIDI: tap a Koala pad, hit the SMK pad; tap a Koala knob,
@@ -100,6 +116,10 @@ last CC, output, and the last raw panel event (for checking a control).
   `m2-tracks` (30c0d15): a 0x00 byte with the LCD deselected before the LED
   frame, and 300 us between frames. Without it about every second pad
   colour change showed shifted colours on M2.
+- `app/transfer.c`: from `m2-tracks`, answers the installer's
+  post-update library/sample check (status ready, empty bank) so the page
+  finishes cleanly; every other library command gets an error, nothing
+  touches Flash.
 - Tests: `tests/koala/test_koala.c` (host, panel events in, MIDI out),
   `tests/koala/sim_smoke.js` (simulator). CI runs both.
 

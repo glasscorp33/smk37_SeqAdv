@@ -56,7 +56,7 @@ static const char *const kp_out_names[KP_OUTS] = {"ALL", "USB", "BLE", "USB+BLE"
 
 static struct {
     /* Settings (setup page, GLOBE). */
-    uint8_t pad_channel, key_channel, base, order_bottom, bank_cc, velocity, out, knob_rel;
+    uint8_t pad_channel, key_channel, base, order, bank_cc, velocity, out, knob_rel;
     /* State. */
     uint8_t bank, knob_bank, fader_bank, setup, shift, shift_used;
     int8_t octave;
@@ -94,12 +94,21 @@ static void kp_cc(unsigned channel, unsigned cc, unsigned value)
     kp.last_cc = (uint8_t)cc; kp.last_cc_value = (uint8_t)value; kp.last_cc_channel = (uint8_t)channel;
 }
 
-/* Pad -> slot 0..15 in Koala's order. Pads 0-7 are the top row, 8-15 the
- * bottom row. TOP: top row = slots 0-7. BOTTOM (MPC style): bottom row first. */
+/* Pad -> slot 0..15 (note = first note + slot). Pads 0-7 are the top row,
+ * 8-15 the bottom row, left to right.
+ * KOALA (default): Koala numbers a bank as a 4 x 4 grid from its bottom row
+ *   up (4 notes per grid row) and, with 2 x 8 pads on screen, draws grid
+ *   rows 3 | 2 as its top row and 1 | 0 as its bottom row. Found on
+ *   Michael's iPad 2026-12-20 (with BOTTOM both halves of each row were
+ *   swapped). Slot = (3 - pad / 4) * 4 + pad % 4.
+ * TOP: top row = slots 0-7. BOTTOM (MPC style): bottom row = slots 0-7. */
+enum { KP_ORDER_KOALA, KP_ORDER_TOP, KP_ORDER_BOTTOM, KP_ORDERS };
+static const char *const kp_order_names[KP_ORDERS] = {"KOALA", "TOP", "BOTTOM"};
 static unsigned kp_slot(unsigned pad)
 {
-    if (!kp.order_bottom) return pad;
-    return pad < 8U ? pad + 8U : pad - 8U;
+    if (kp.order == KP_ORDER_TOP) return pad;
+    if (kp.order == KP_ORDER_BOTTOM) return pad < 8U ? pad + 8U : pad - 8U;
+    return (3U - pad / 4U) * 4U + pad % 4U;
 }
 static unsigned kp_first_note(void) { return kp.base + (kp.bank_cc ? 0U : kp.bank * 16U); }
 static unsigned kp_pad_note(unsigned pad) { return kp_first_note() + kp_slot(pad); }
@@ -157,7 +166,7 @@ static void kp_setting(unsigned knob, int delta)
     case 0: kp.pad_channel = (uint8_t)kp_clamp(kp.pad_channel + delta, 0, 15); break;
     case 1: kp.key_channel = (uint8_t)kp_clamp(kp.key_channel + delta, 0, 15); break;
     case 2: kp.base = (uint8_t)kp_clamp(kp.base + delta, 0, 127); break;
-    case 3: kp.order_bottom = (uint8_t)kp_wrap(kp.order_bottom + delta, 2); break;
+    case 3: kp.order = (uint8_t)kp_wrap(kp.order + delta, KP_ORDERS); break;
     case 4: kp.bank_cc = (uint8_t)kp_wrap(kp.bank_cc + delta, 2); if (kp.bank_cc) kp.bank = 0; break;
     case 5: kp.velocity = (uint8_t)kp_clamp(kp.velocity + delta, 0, 127); break;   /* 0 = from the pad */
     case 6: kp.out = (uint8_t)kp_wrap(kp.out + delta, KP_OUTS); break;
@@ -278,7 +287,7 @@ void seqadv_event(unsigned kind, unsigned id, int value)
 
 /* Pad colours (smk37_pad_color, app/board/panel.c). Even channel values
  * only: if a frame is ever shifted by one bit it dims instead of changing
- * colour (M1 observation). Pad 1 of the bank (Koala's first pad) is brighter. */
+ * colour (M1 observation). The pad sending the bank's first note is brighter. */
 uint32_t seqadv_pad_color(unsigned pad)
 {
     static const uint32_t bank_colour[4] = {0x001A00, 0x00081E, 0x1E0E00, 0x14001E};  /* A green, B blue, C orange, D purple */
@@ -349,7 +358,7 @@ static void kp_text_main(char text[KP_LINES][KP_TEXT])
     else { p = kp_put(p, " BANK "); *p++ = (char)('A' + kp.bank); *p = 0; }
     unsigned first = kp_first_note(), last = first + 15U;
     p = kp_put(text[2], "NOTES "); kp_range(p, first, last > 127U ? 127U : last);
-    kp_put(text[3], kp.order_bottom ? "PAD 1 = BOTTOM LEFT" : "PAD 1 = TOP LEFT");
+    p = kp_put(text[3], "PAD ORDER "); kp_put(p, kp_order_names[kp.order % KP_ORDERS]);
     p = kp_put(text[4], "KEYS CH"); p = kp_number(p, kp.key_channel + 1L, 2);
     p = kp_put(p, " OCT "); *p++ = kp.octave < 0 ? '-' : '+'; kp_number(p, kp.octave < 0 ? -kp.octave : kp.octave, 1);
     p = kp_put(text[5], "KNOBS "); *p++ = (char)('1' + kp.knob_bank); p = kp_put(p, " CC");
@@ -382,7 +391,7 @@ static void kp_text_setup(char text[KP_LINES][KP_TEXT])
     p = kp_put(text[1], "K1 PAD CH    "); kp_number(p, kp.pad_channel + 1L, 2);
     p = kp_put(text[2], "K2 KEY CH    "); kp_number(p, kp.key_channel + 1L, 2);
     p = kp_put(text[3], "K3 1ST NOTE  "); kp_number(p, kp.base, 3);
-    p = kp_put(text[4], "K4 PAD 1     "); kp_put(p, kp.order_bottom ? "BOTTOM" : "TOP");
+    p = kp_put(text[4], "K4 ORDER     "); kp_put(p, kp_order_names[kp.order % KP_ORDERS]);
     p = kp_put(text[5], "K5 < >       "); kp_put(p, kp.bank_cc ? "CC 14/15" : "NOTES");
     p = kp_put(text[6], "K6 VELOCITY  ");
     if (kp.velocity) kp_number(p, kp.velocity, 3); else kp_put(p, "PAD");

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception
 // Headless smoke test of the browser simulator build on the koala-pad branch:
-// it boots into KoalaPad, pads and keys give note on/off on channels 1 and 2
+// it boots into KoalaPad, pads (KOALA order) and keys give note on/off on channels 1 and 2
 // (read from the Web MIDI queue of web/engine/seqadv_sim.c), the screen draws.
 // usage: node tests/koala/sim_smoke.js build/web/simulator.wasm
 'use strict';
@@ -20,7 +20,7 @@ const all = [];
 event(PAD, 15, 80); all.push(...run(5)); event(PAD, 15, 0); all.push(...run(5));
 event(KEY, 12, 90); all.push(...run(5)); event(KEY, 12, 0); all.push(...run(5));
 const has = (status, note, vel) => all.some(v => (v & 0xff) === status && ((v >> 8) & 0x7f) === note && (vel === undefined || ((v >> 16) & 0x7f) === vel));
-check(has(0x90, 51, 80) && has(0x80, 51), 'pad 16 -> note 51 on/off, channel 1');
+check(has(0x90, 39, 80) && has(0x80, 39), 'pad 16 (KOALA order) -> note 39 on/off, channel 1');
 check(has(0x91, 60, 90) && has(0x81, 60), 'key 12 -> C4 (60) on/off, channel 2');
 check(!all.some(v => (v & 0xff) === 0xf8), 'no MIDI clock');
 const pixels = new Uint16Array(c.memory.buffer, c.sim_pixels(), 240 * 240);
