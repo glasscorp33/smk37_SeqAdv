@@ -260,7 +260,7 @@ static void sq_draw_tiles(unsigned top, unsigned height)
         paint_fill(x, y, 28, height, fill);
         if (!filled && t.state != T_PLAYHEAD) sq_box(x, y, 28, height, t.state == T_QUEUED ? sq_565(t.rgb) : C_EMPTY);
         if (t.state == T_CURRENT) { sq_box(x, y, 28, height, C_WHITE); sq_box(x + 1, y + 1, 26, height - 2, C_WHITE); }
-        sq_centre(x + 2, y, 24, height, t.label, 2, filled || t.state == T_PLAYHEAD ? BACK : sq.pads == PADS_STEP && sq_layer() == SQ_NONE ? C_EMPTY : C_LIGHT, fill);
+        sq_centre(x + 2, y, 24, height, t.label, 2, filled || t.state == T_PLAYHEAD ? BACK : sq.pads == PADS_STEP && sq_layer() == SQ_NONE ? C_FAINT : C_LIGHT, fill);
         if (locks) paint_fill(x + 21, y + 3, 4, 4, C_YELLOW);
     }
 }
@@ -657,6 +657,7 @@ static void sq_frame(void)
             sq.repeat_at = now + 60U;
         }
     }
+    if (sq.counting) sq_toast_number("COUNT IN", (int)(sq.count_ticks + SEQ_PPQN - 1) / SEQ_PPQN, -1);
     sq_clock_follow();
     sq_save_poll(now);
     sq_leds();

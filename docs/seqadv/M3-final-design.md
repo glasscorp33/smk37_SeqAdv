@@ -8,17 +8,18 @@ Status: design, 2026-12-23. Timing rules of M1 and M1.5 are unchanged.
 > **Tap** a button to go there or switch it on/off.
 > **Hold** it, and the pads, keys and knobs become its options. The screen shows them.
 
-No function needs three controls. SHIFT (KNOB BANK held) is the same rule: it
+Only copying a sequence or saving into another project needs a third control
+(SHIFT). SHIFT (KNOB BANK held) is the same rule: it
 shows the global knobs. A tap is a release within 250 ms with nothing else
 touched, so a tap acts on release; PLAY, REC and pads that play act on press.
 
 | Button | Tap | Hold |
 |---|---|---|
-| PARA | Home: track screen, track pads | pads: select track 1-16. Keys 1-16: MIDI channel |
-| SEQ | Step editing on/off | pads: sequence 1-16 (two pads together: chain) |
-| PATCH | Pads play the track's sounds, on/off | drum track, pads: mute sounds 1-16 |
+| PARA | Home: knobs, track pads. Again: all tracks | pads: select track 1-16. Keys 1-16: MIDI channel |
+| SEQ | Step editing. Again: piano roll / sound grid | pads: sequence 1-16 (two pads together: chain) |
+| PATCH | Pads play the track's sounds. Again: 16 levels | drum track, pads: mute sounds 1-16 |
 | ARP | Arpeggiator on/off | keys: printed functions and RATE; knobs: mode, rate, octave, gate |
-| NOTE REPEAT | Repeat stays on/off | Repeat while held; RATE keys or K1: rate |
+| NOTE REPEAT | Repeat stays on/off | Repeat while held; RATE keys or K1: rate. On the track pads: pads 1-8 loop the last steps, pad 16 fill |
 | SCALE | Scale on/off | keys: transpose; pads: scale |
 | CHORD | Chord on/off | pads: chord type |
 | FX | **Undo**, again: redo | **Erase**: + pad or key removes that note (while playing: as it passes), + knob removes its movement, + step pad clears the step |
@@ -27,8 +28,8 @@ touched, so a tap acts on release; PLAY, REC and pads that play act on press.
 | FADER BANK | Tracks 1-8 / 9-16 | - |
 | SEQ PLAY | Play / stop | - |
 | SEQ REC | Record on/off, also while playing | - |
-| < > | Step page, menu item | - |
-| OCTAVE | Keyboard octave | - |
+| < > | Previous / next track; step page; menu item | - |
+| OCTAVE | Keyboard octave; drum pads: 16 sounds down / up | - |
 
 SHIFT + knob, on every screen: K1 tempo, K2 swing, K3 track length, K4 step
 rate, K5 new-note length, K6 timing correct, K7 its strength, K8 transpose.
@@ -87,7 +88,6 @@ SHIFT + pad copies the current sequence there. Song: edited from the menu.
 - Turning any control shows its name and value large for 1 s.
 - Holding a button shows its options at once; that replaces the footer hints.
 - State never depends on colour alone (outline, bar or word as well).
-- Piano roll (melodic) and lane grid (drum): SEQ again in step mode.
 
 ## 8. Checks before each push
 
