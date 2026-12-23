@@ -142,6 +142,22 @@ test('transpose', () => {
   press(B.SEQ); tap(PAD, 0); press(B.PLAY); hold(B.SCALE, () => tap(KEY, 15)); let l = run(2); check(ons(l, 1, 63).length === 1, 'hold SCALE + key: +3'); check(!lit(B.SEQ) === false, 'mode kept');
   hold(B.SCALE, () => tap(KEY, 12)); l = run(2); check(ons(l, 1, 60).length === 1, 'C4: back to 0');
 });
+test('recording while transposed', () => {
+  hold(B.SCALE, () => tap(KEY, 15)); press(B.REC); press(B.PLAY); run(2.4); const heard = tap(KEY, 12); press(B.REC); const l = run(4);
+  check(ons(heard, 1, 60).length === 1 && ons(l, 1, 60).length >= 1 && !ons(l, 1, 63).length, `plays back what was heard (${ons(l, 1).map(m => m.a)})`);
+});
+test('loop and fill', () => {
+  press(B.SEQ); for (const p of [0, 1]) tap(PAD, p); press(B.PARA); let l = press(B.PLAY).concat(run(0.15)); down(BUTTON, B.REPEAT, 1); run(0.02); down(PAD, 0); l = run(1);
+  check(ons(l, 1).length >= 7, `1/16 loop (${ons(l, 1).length})`); up(PAD, 0); up(BUTTON, B.REPEAT); run(2); l = run(2); check(ons(l, 1).length === 2, 'released: the music goes on');
+  check(!lit(B.REPEAT), 'note repeat stays off');
+});
+test('P-6 sound banks', () => {
+  tap(PAD, 4); press(B.PATCH); let l = tap(PAD, 8); check(ons(l, 11, 48).length === 1, 'P-6 pad 1 = note 48'); press(B.OCT_UP); l = tap(PAD, 8); check(ons(l, 11, 64).length === 1, 'OCTAVE+: next 16 sounds');
+});
+test('free sequences', () => {
+  hold(B.SEQ, () => turn(0, 1)); tap(PAD, 1); hold(B.SEQ, () => tap(PAD, 3)); press(B.SEQ); tap(PAD, 0); hold(B.PARA, () => tap(PAD, 0)); check(pad(0) === '1', 'track 1 stayed on its own sequence');
+  hold(B.PARA, () => tap(PAD, 1)); check(pad(0).startsWith('C4'), 'track 2 has sequence 4');
+});
 test('sequences', () => {
   press(B.SEQ); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 1)); check(pad(0) === '1', `sequence 2 is empty (${pad(0)})`); check(lit(B.SEQ), 'still in STEP');
   tap(KEY, 14); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 0)); press(B.PLAY); run(0.5);

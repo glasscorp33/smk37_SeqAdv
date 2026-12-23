@@ -29,6 +29,14 @@ static void sq_tile(unsigned pad, struct sq_tile *t)
     if (sq.view == VIEW_SONG && layer == SQ_NONE) layer = B_SEQ;
     switch (layer) {
     case B_PARA: sq_tile_track(t, pad, 0); return;
+    case B_REPEAT:
+        if (sq.pads != PADS_TRACK) break;
+        t->rgb = pad < 8 ? 0x5fd7ff : 0xff4040;
+        if (pad < 8) { char *p = sq_put(t->label, "1/"); p = sq_number(p, 16 / (sq_loops[pad] % 3U ? sq_loops[pad] : sq_loops[pad] * 2 / 3), 1); if (sq_loops[pad] % 3U == 0) sq_put(p, "."); }
+        else if (pad == SQ_PAD_FILL) sq_tile_name(t, "FILL");
+        else return;
+        t->state = sq.performing == pad || (pad == SQ_PAD_FILL && seq_filling()) ? T_CURRENT : T_DIM;
+        return;
     case B_SEQ:
         sq_number(t->label, pad + 1L, 1);
         t->rgb = seq_free() ? t->rgb : 0x5fd7ff;
@@ -324,10 +332,14 @@ static void sq_draw_title(void)
     const char *hint = "";
     switch (layer) {
     case B_PARA: sq_put(s, "SELECT TRACK"); hint = "KEYS 1-16: MIDI CHANNEL"; break;
-    case B_SEQ: sq_put(s, "SEQUENCES"); hint = "TWO PADS: CHAIN   SHIFT: COPY"; break;
+    case B_SEQ: {
+        unsigned first, last;
+        if (seq_chained(sq.track, &first, &last)) { p = sq_put(s, "CHAIN "); p = sq_number(p, first + 1L, 1); *p++ = '-'; sq_number(p, last + 1L, 1); }
+        else sq_put(s, seq_free() ? "TRACK SEQUENCE" : "SEQUENCES");
+        hint = "TWO PADS: CHAIN   SHIFT: COPY"; break; }
     case B_PATCH: sq_put(s, sq_is_drum() ? "MUTE SOUNDS" : "NOT A DRUM TRACK"); break;
     case B_ARP: sq_put(s, "ARPEGGIATOR"); hint = "KEYS: PRINTED FUNCTIONS"; break;
-    case B_REPEAT: sq_put(s, "NOTE REPEAT"); hint = "RATE KEYS OR K1"; break;
+    case B_REPEAT: if (sq.pads == PADS_TRACK) { sq_put(s, "LOOP AND FILL"); hint = "HOLD A PAD   RATE KEYS: NOTE REPEAT"; } else { sq_put(s, "NOTE REPEAT"); hint = "RATE KEYS OR K1"; } break;
     case B_SCALE: p = sq_put(s, "TRANSPOSE "); sq_signed(p, seq_transposition()); hint = "KEYS: TRANSPOSE   PADS: SCALE"; break;
     case B_CHORD: sq_put(s, "CHORD"); hint = "MEM: LAST CHORD PLAYED"; break;
     case B_FX: sq_put(s, "ERASE"); hint = "TOUCH A PAD, KEY OR KNOB"; break;
@@ -339,7 +351,7 @@ static void sq_draw_title(void)
         p = sq_number(s, sq.track + 1L, 1); *p++ = ' '; sq_put(p, t->name);
         if (sq.view == VIEW_SONG) sq_put(s, "SONG");
         else if (sq.view == VIEW_MENU) sq_put(s, "MENU");
-        p = sq_put(sub, sq.view == VIEW_MAIN ? views[sq.pads][sq.second | (unsigned)sq_overview()] : sq.view == VIEW_MENU ? "K1 CHOOSE  K2 CHANGE" : "TAP PADS TO ADD SEQUENCES");
+        p = sq_put(sub, sq.view == VIEW_MAIN ? views[sq.pads][sq.second | (unsigned)sq_overview()] : sq.view == VIEW_MENU ? "K1 CHOOSE  K2 CHANGE" : seq_free() ? "TAP PADS: ADD SCENE  SHIFT: STORE IT" : "TAP PADS TO ADD SEQUENCES");
         if (sq.view == VIEW_MAIN) {
             if (sq.pads == PADS_STEP) {
                 p = sq_put(p, sq.second ? "  PAGE " : " PAGE "); p = sq_number(p, sq.page + 1L, 1); p = sq_put(p, "/"); p = sq_number(p, (seq_pattern(sq.track, sq_seq())->length + 15L) / 16L, 1);
@@ -604,7 +616,7 @@ static void sq_draw(void)
     static unsigned layout;
     if (!paint_rendering) {                 /* decided once per frame */
         unsigned layer = sq_layer(), globals = sq.shift && fm1_millis() - sq.shift_since >= SQ_TAP_MS;
-        layout = sq.view == VIEW_DIAG ? 1U : layer != SQ_NONE && layer != B_REPEAT ? 2U : globals ? 3U : sq.view != VIEW_MAIN ? 3U + sq.view :
+        layout = sq.view == VIEW_DIAG ? 1U : layer != SQ_NONE && (layer != B_REPEAT || sq.pads == PADS_TRACK) ? 2U : globals ? 3U : sq.view != VIEW_MAIN ? 3U + sq.view :
                  sq.pads == PADS_STEP ? sq.second ? 6U : 7U : sq.pads == PADS_PLAY ? 8U : sq_overview() ? 10U : 9U;
     }
     if (sq_changed(W_BACK, layout)) paint_fill(0, 0, FM1_SCREEN_WIDTH, FM1_SCREEN_HEIGHT, BACK);

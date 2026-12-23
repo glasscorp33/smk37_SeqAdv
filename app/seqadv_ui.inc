@@ -108,13 +108,14 @@ static struct {
     uint16_t pads_down;                     /* STEP mode: pads held */
     uint8_t pads_edited, step_keyed, seq_first;
     uint8_t last[4], last_count, last_velocity, keys_down;
+    uint8_t performing;                     /* pad that loops the last steps */
     uint8_t sustain, bend_track, bend_active, mod_track, mod_active;
     uint8_t fader_seen, fader_live, fader_at[SQ_FADERS];
     uint8_t menu, song, repeat_key, tap_count, first_draw;
     uint32_t hold_since, shift_since, pad_since, repeat_at, taps[4], leds, free_tick;
     int32_t count_ticks;
     /* saving */
-    uint32_t saved_revision, saved_check, dirty_since;
+    uint32_t touched, saved_revision, saved_check, dirty_since;
     uint8_t store_ok, save_wanted, save_slot, saving, dirty;
     /* big message: last control touched, or a notice */
     char toast_name[14], toast_value[14]; uint32_t toast_until; int16_t toast_bar;
@@ -178,9 +179,15 @@ static const struct seq_out sq_out = {sq_emit, sq_engine_control};
 /* Notes made by the keys and pads (after scale, chord, arp, repeat). */
 static void sq_play_out(unsigned track, unsigned note, unsigned velocity)
 {
+    /* The keys sound as played. The engine transposes on playback, so the
+     * recorded note is the one that will come out as this one. */
+    static int8_t shift[128];
     sq_send(track, velocity ? 0x90 : 0x80, note, velocity);
-    if (!velocity) seq_record_off(track, note);         /* ignored unless it was recorded */
-    else if (sq.rec && seq_running() && sq.hold != B_FX) (void)seq_record_on(track, note, velocity);
+    if (velocity) shift[note] = seq_track(track)->flags & (SEQ_FLAG_NO_TRANSPOSE | SEQ_FLAG_DRUM) ? 0 : (int8_t)seq_transposition();
+    int stored = (int)note - shift[note];
+    if (stored < 0 || stored > 127) return;
+    if (!velocity) seq_record_off(track, (unsigned)stored);     /* ignored unless it was recorded */
+    else if (sq.rec && seq_running() && sq.hold != B_FX) (void)seq_record_on(track, (unsigned)stored, velocity);
 }
 
 /* ---- Clock ---- */
@@ -214,7 +221,10 @@ static void sq_play(void)
 {
     if (sq_playing()) return;
     if (pr.clock_in) { sq.follow = 1; sq_toast("WAITING", "FOR CLOCK", -1); return; }  /* starts on the next pulse */
-    if (sq.saving) { store_save_cancel(); sq.saving = 0; }  /* the previous version stays valid */
+    if (sq.saving) {                        /* the previous version stays valid; a save that was asked for is redone */
+        store_save_cancel(); sq.saving = 0; sq.saved_revision = ~seq_revision();
+        if (sq.save_slot != SQ_WORK_SLOT) sq.save_wanted = 1;
+    }
     sq_late_reset();
     if (sq.rec && pr.count_in) { sq.counting = 1; sq.count_ticks = pr.count_in * SEQ_BAR_TICKS; }
     else { seq_start(); play_transport(1); }    /* 0xFA; the first tick carries 0xF8 and step 0 */
@@ -423,14 +433,18 @@ static void sq_save(unsigned slot)
 static void sq_save_poll(uint32_t now)
 {
     static uint32_t looked;
+    if (!sq.store_ok || sq_playing() || seqadv_clock.running) { sq.dirty_since = now; return; }
+    /* Erasing a sector takes tens of milliseconds: an automatic save waits
+     * until the hands have been off the panel, a running one pauses. */
+    unsigned idle = !sq.keys_down && !sq.pads_down && now - sq.touched >= (sq.saving ? 400U : 1500U);
     if (now - looked >= 500U) {             /* what is on the panel differs from what is stored? */
         looked = now;
         unsigned dirty = seq_revision() != sq.saved_revision || sq_project_check() != sq.saved_check;
         if (dirty && !sq.dirty) sq.dirty_since = now;
         sq.dirty = (uint8_t)dirty;
     }
-    if (!sq.store_ok || sq_playing() || seqadv_clock.running) { sq.dirty_since = now; return; }
     if (sq.saving) {
+        if (!idle && sq.save_slot == SQ_WORK_SLOT) return;
         int r = store_save_step();
         if (r == 1) return;
         sq.saving = 0;
@@ -438,7 +452,7 @@ static void sq_save_poll(uint32_t now)
         if (r) sq.saved_revision = ~seq_revision();
         return;
     }
-    unsigned automatic = sq.dirty && now - sq.dirty_since >= SQ_AUTOSAVE_MS;
+    unsigned automatic = sq.dirty && idle && now - sq.dirty_since >= SQ_AUTOSAVE_MS;
     if (!sq.save_wanted && !automatic) return;
     unsigned slot = sq.save_wanted ? sq.save_slot : SQ_WORK_SLOT;
     char name[STORE_NAME + 1], *p = sq_put(name, "PROJECT ");
@@ -555,7 +569,7 @@ static void sq_boot(void)
     seq_init();
     play_init(sq_play_out);
     sq_project_defaults();
-    sq.hold = SQ_NONE; sq.repeat_key = SQ_NONE; sq.leds = ~0U; sq.window_start = fm1_millis();
+    sq.hold = SQ_NONE; sq.repeat_key = SQ_NONE; sq.performing = SQ_NONE; sq.leds = ~0U; sq.window_start = fm1_millis();
     sq.last[0] = 60; sq.last_count = 1; sq.last_velocity = 100;
     sq.store_ok = fm1_flash_size() >= STORE_BYTES && store_open(&sq_flash) == 0;
     if (sq.store_ok && store_used(SQ_WORK_SLOT)) (void)sq_load(SQ_WORK_SLOT);
@@ -567,7 +581,7 @@ void seqadv_panic(void)
 {
     sq_all_off();
     sq.shift = 0; sq.hold = SQ_NONE; sq.pads_down = 0; sq.keys_down = 0; sq.repeat_key = SQ_NONE;
-    seq_erase(sq.track, -1, 0);
+    seq_erase(sq.track, -1, 0); seq_beat_repeat(0); seq_fill(0); sq.performing = SQ_NONE;
 }
 
 /* ---- Actions ---- */
@@ -816,6 +830,8 @@ static void sq_step_toggle(unsigned step)
     else for (unsigned i = 0; i < sq.last_count; ++i) (void)seq_note_add(t, s, step, sq.last[i], sq.last_velocity, pr.gate);
     sq.step = (uint8_t)step;
 }
+enum { SQ_PAD_FILL = 15 };
+static const uint8_t sq_loops[8] = {1, 2, 3, 4, 6, 8, 12, 16};     /* beat repeat, in 1/16 */
 /* 16 levels: the pads are velocities 8, 16 .. 127 of one sound. */
 static unsigned sq_level_velocity(unsigned pad) { unsigned v = (sq_pad_sound(pad) + 1U) * 8U; return v > 127U ? 127U : v; }
 static void sq_pad(unsigned id, unsigned velocity)
@@ -823,6 +839,8 @@ static void sq_pad(unsigned id, unsigned velocity)
     unsigned bit = 1U << id;
     if (!velocity) {
         play_event(PLAY_PADS, id, sq.track, 0, 0);
+        if (sq.performing == id) { seq_beat_repeat(0); sq.performing = SQ_NONE; }
+        if (id == SQ_PAD_FILL) seq_fill(0);
         if (seq_running()) seq_erase(sq.track, -1, 0);
         if (sq.pads_down & bit) {
             if (!sq.pads_edited && fm1_millis() - sq.pad_since < 350U) sq_step_toggle(sq.page * 16U + id);
@@ -834,11 +852,16 @@ static void sq_pad(unsigned id, unsigned velocity)
         return;
     }
     if (sq.view == VIEW_SONG && sq.hold == SQ_NONE) {   /* write the song: each tap adds a sequence after the cursor */
+        if (sq.shift && seq_free()) { seq_scene_store(id); sq_toast_number("SCENE SAVED", (int)id + 1, -1); return; }
         unsigned at = seq_song_length() ? sq.song + 1U : 0;
         if (seq_song_insert(at, id, 1)) sq_toast("SONG", "FULL", -1); else sq.song = (uint8_t)at;
         return;
     }
     switch (sq.hold) {
+    case B_REPEAT:                          /* on the track pads: loop the last steps, or fill */
+        if (sq.pads != PADS_TRACK) break;
+        if (id < 8) { sq.performing = (uint8_t)id; seq_beat_repeat(sq_loops[id]); } else if (id == SQ_PAD_FILL) seq_fill(1);
+        return;
     case B_PARA: sq_select(id); return;
     case B_SEQ:
         if (sq.shift) {
@@ -946,6 +969,13 @@ static void sq_button(unsigned id, int down)
         else sq_select((sq.track + SEQ_TRACKS + (unsigned)delta) % SEQ_TRACKS);
         break;
     case B_OCT_DOWN: case B_OCT_UP:
+        if (sq_is_drum() && sq.pads != PADS_TRACK) {    /* next 16 sounds: the P-6 has 48 */
+            int base = seq_track(sq.track)->pad_base + 16 * delta;
+            if (base < 0 || base > 112) break;
+            for (unsigned lane = 0; lane < 16; ++lane) seq_lane_mute(sq.track, lane, 0);
+            seq_set_pad_base(sq.track, (unsigned)base); sq_toast_number("SOUNDS FROM", base, -1);
+            break;
+        }
         sq.octave = (int8_t)sq_clamp(sq.octave + delta, -3, 3); sq_toast_number("OCTAVE", sq.octave, -1);
         break;
     default: break;                         /* BT: M-VAVE's library */
@@ -1164,6 +1194,7 @@ static void sq_pressure(unsigned pad, unsigned value)
 void seqadv_event(unsigned kind, unsigned id, int value)
 {
     if (!sq.active) return;
+    sq.touched = fm1_millis();
     if (kind != SMK37_PRESSURE) { sq.kind = (uint8_t)kind; sq.id = (uint8_t)id; sq.value = (int16_t)value; ++sq.events; }
     if (kind == SMK37_BUTTON && id == B_KNOB_BANK) {
         uint32_t now = fm1_millis();
