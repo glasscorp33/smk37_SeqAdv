@@ -88,7 +88,9 @@ unsigned seq_loops(unsigned tr);        /* completed passes of the current patte
 unsigned seq_sounding(void);
 unsigned seq_track_sounding(unsigned tr);
 void seq_release_track(unsigned tr);
-uint32_t seq_revision(void);            /* changes with every edit of saved data (dirty flag for storage) */
+uint32_t seq_revision(void);            /* changes with every edit of saved data, including every change of a
+                                         * pattern's events (not the FRESH marks); playback changing the
+                                         * current sequence does not count */
 
 /* ---- Which sequence plays ----
  * LINKED: one sequence for all tracks. FREE: each track has its own. */
@@ -100,13 +102,13 @@ void seq_set_change(unsigned mode);  unsigned seq_change(void);
  * BAR: next bar line; END: when the longest playing pattern of the sequence
  * (LINKED) or this track's pattern (FREE) ends). BAR and END restart the
  * pattern at step 0. LINKED ignores tr. Cancels a chain. Asking for the
- * current one cancels a queued change. While a song plays, seq_select and
- * seq_chain switch song mode off. */
+ * current one cancels a queued change. seq_select and seq_chain switch song
+ * mode off, playing or stopped. */
 void seq_select(unsigned tr, unsigned sq);
 unsigned seq_current(unsigned tr);
 int seq_queued(unsigned tr);            /* queued sequence or -1 */
 /* Chain: play first..last (either direction) in a loop, each one until its
- * end. LINKED: one global chain; FREE: per track. */
+ * end; seq_start begins at first. LINKED: one global chain; FREE: per track. */
 void seq_chain(unsigned tr, unsigned first, unsigned last);
 int seq_chained(unsigned tr, unsigned *first, unsigned *last);
 /* Song: entries of (scene, repeats). LINKED: scene n = sequence n for every
@@ -186,15 +188,25 @@ int seq_pattern_double(unsigned tr, unsigned sq);               /* length x2 wit
 /* Which steps hold something: bit mask by step; note = -1 any note (locks do not count), 0..127 that note. */
 void seq_used(unsigned tr, unsigned sq, int note, uint32_t mask[4]);
 
-/* Undo: one level, one pattern or one whole sequence. Call seq_undo_mark
- * before an edit gesture (tr = SEQ_TRACKS: every track of sq). seq_undo swaps the
- * stored and the current content, so calling it again is redo. Marking may
- * fail when the pool is short (-1): the edit still goes on, undo is then
- * empty. The stored copy uses pool events and is dropped when the pool runs out. */
-int seq_undo_mark(unsigned tr, unsigned sq);
+/* Undo: one level, one gesture. seq_undo_begin announces that the next edits
+ * form a new gesture; the stored one stays until the first of them changes
+ * something. Every change of a pattern's events (editing, recording, erasing)
+ * first copies that pattern, once per gesture, any number of patterns.
+ * seq_undo swaps the whole group with the stored copies, so calling it again is
+ * redo; it closes notes being recorded first, and the next edit after it starts
+ * a new group. Length and rate are restored only when seq_pattern_copy,
+ * seq_sequence_copy or seq_pattern_double changed them in the gesture
+ * (seq_set_length and seq_set_rate do not take part). The copies use pool
+ * events (one per event and one per pattern). When a copy does not fit, or an
+ * edit needs the room, the group is dropped and the gesture has no undo. */
+void seq_undo_begin(void);
+/* The gesture also changes this pattern's length and rate (a pattern sent by
+ * the editor): undo restores them too. Counts as the gesture's first change. */
+void seq_undo_shape(unsigned tr, unsigned sq);
+void seq_undo_forget(void);             /* empties the undo store */
 int seq_undo(void);                     /* 0 done, -1 nothing stored */
 int seq_can_undo(void);
-unsigned seq_undo_events(void);         /* pool events held by the stored copy */
+unsigned seq_undo_events(void);         /* pool events held by the stored copies */
 
 /* ---- Recording ---- (only while running)
  * A note played live on a track is stored in its current pattern, as given: pass it
@@ -202,7 +214,9 @@ unsigned seq_undo_events(void);         /* pool events held by the stored copy *
  * (rates 64 and 96) move to the nearest one a step can hold.
  * grid in ticks (0 = as played, else 8 12 16 24 32 48), strength 0..100 % pulls it to the
  * swung grid; the rest is kept as nudge. A note moved ahead of the playhead gets FRESH so it
- * is not heard twice. Release sets the length. */
+ * is not heard twice (before the first tick: step 0). While its key is down the
+ * recorded note is not played. Release sets the length, at most the pattern
+ * length - 1 tick. */
 void seq_set_record_grid(unsigned ticks, unsigned strength);
 unsigned seq_record_grid(void);  unsigned seq_record_strength(void);
 unsigned seq_record_on(unsigned tr, unsigned note, unsigned velocity);  /* event id or SEQ_NIL */

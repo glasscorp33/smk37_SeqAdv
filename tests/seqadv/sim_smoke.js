@@ -176,7 +176,7 @@ test('saving', () => {
   c = new WebAssembly.Instance(module_, {}).exports; c._initialize(); flash().set(saved); c.sim_boot(0); c.sim_seqadv_sound(2); now = 0; run(0.1);
   press(B.SEQ); check(pad(3).startsWith('C4'), `the step is back after a restart (${pad(3)})`);
   press(B.PLAY); let l = run(2); const n = l.filter(m => m.s === 0xf8).length; check(n > 98 && n < 105, `and the tempo 127 (${n})`); press(B.PLAY);
-  tap(PAD, 5); hold(B.GLOBE, () => tap(PAD, 0)); check(pad(3).startsWith('C4') && pad(5) === '6', `GLOBE + pad 1 opens project 1 (${pad(3)},${pad(5)})`);
+  tap(PAD, 5); hold(B.GLOBE, () => tap(PAD, 0)); hold(B.GLOBE, () => tap(PAD, 0)); run(2); check(pad(3).startsWith('C4') && pad(5) === '6', `GLOBE + pad 1 opens project 1 (${pad(3)},${pad(5)})`);
 });
 test('no flash while playing', () => {
   press(B.SEQ); press(B.PLAY); const image = Buffer.from(flash()); for (let i = 0; i < 8; ++i) { tap(PAD, i); run(1); } hold(B.SHIFT, () => press(B.REC)); run(4);
@@ -212,6 +212,100 @@ test('stress', () => {
   watch(hold(B.SHIFT, () => press(B.PLAY))); watch(run(3));
   check(!bad, 'only valid MIDI bytes'); check(!sound.size, `no hanging note after 12000 random actions (${[...sound.keys()].map(k => (k >> 8) + 1 + ':' + (k & 255))})`);
 });
+// ---- Every finding of the adversarial review of 2026-12-23 ----
+const restart = () => { const image = flash().slice(); c = new WebAssembly.Instance(module_, {}).exports; c._initialize(); flash().set(image); c.sim_boot(0); c.sim_seqadv_sound(2); now = 0; run(0.1); };
+const save = () => hold(B.SHIFT, () => press(B.REC));
+const has = (...steps) => steps.every(i => !/^\d+[>*]?$/.test(pad(i))) && [...Array(16).keys()].filter(i => !steps.includes(i)).every(i => /^\d+[>*]?$/.test(pad(i)));
+const grid = () => [...Array(16)].map((_, i) => pad(i)).join(' ');
+const send = (b) => { new Uint8Array(c.memory.buffer, c.sim_file(), 1)[0] = b; c.sim_midi(1); };
+test('status line holds everything', () => {
+  hold(B.SCALE, () => { tap(PAD, 4); tap(KEY, 0); }); hold(B.CHORD, () => tap(PAD, 7)); press(B.ARP); hold(B.ARP, () => tap(KEY, 3)); hold(B.REPEAT, () => tap(KEY, 29)); press(B.REPEAT); run(2); press(B.SEQ); run(2); press(B.PLAY); save(); run(3);
+  check(lit(B.PLAY) && lit(B.ARP) && lit(B.REPEAT), 'still alive with all states on');
+});
+test('work survives after a project save', () => {
+  press(B.SEQ); tap(PAD, 0); run(6); tap(PAD, 1); tap(PAD, 2); save(); run(10); restart(); press(B.SEQ); check(has(0, 1, 2), grid());
+  tap(PAD, 3); run(8); hold(B.GLOBE, () => tap(PAD, 0)); hold(B.GLOBE, () => tap(PAD, 0)); run(12); check(has(0, 1, 2), 'project opened: ' + grid()); restart(); press(B.SEQ); check(has(0, 1, 2), 'the opened project is the work now: ' + grid());
+});
+test('open: asks before losing work, finishes a waiting save', () => {
+  press(B.SEQ); tap(PAD, 0); save(); run(3); hold(B.GLOBE, () => tap(PAD, 1)); run(3); tap(PAD, 1); hold(B.SHIFT, () => 0); save(); run(3);     // P1: 1; P2: 1 2
+  hold(B.GLOBE, () => tap(PAD, 0)); run(3); check(has(0), 'P1 opens at once, nothing unsaved: ' + grid());
+  tap(PAD, 4); hold(B.GLOBE, () => tap(PAD, 1)); run(3); check(has(0, 4), 'unsaved: first press only warns: ' + grid());
+  press(B.PLAY); save(); hold(B.GLOBE, () => tap(PAD, 1)); run(6); check(has(0, 1), 'save waiting: then P2 opens: ' + grid());
+  hold(B.GLOBE, () => tap(PAD, 0)); run(3); check(has(0, 4), 'and P1 was saved as P1: ' + grid());
+});
+test('damaged project leaves the work alone', () => {
+  press(B.SEQ); tap(PAD, 0); const before = flash().slice(); save(); run(3); const f = flash();
+  let n = 0; for (let at = 0; at < 0x83000; at += 4096) if (f[at] === 0x53 && f[at + 1] === 0x51 && Buffer.compare(Buffer.from(f.slice(at, at + 4096)), Buffer.from(before.slice(at, at + 4096)))) { f[at + 600] ^= 0x10; ++n; }
+  check(n > 0, 'found the sectors to damage'); tap(PAD, 5); hold(B.GLOBE, () => tap(PAD, 0)); hold(B.GLOBE, () => tap(PAD, 0)); run(3); check(has(0, 5), 'work kept: ' + grid());
+});
+test('save with a latched arp, and while editing', () => {
+  hold(B.ARP, () => tap(KEY, 8)); press(B.ARP); tap(KEY, 3); run(1); let image = Buffer.from(flash()); save(); run(4); check(Buffer.compare(image, Buffer.from(flash())) !== 0, 'the arp is released and the save goes on'); press(B.ARP);
+  press(B.SEQ); save(); for (let i = 0; i < 12; ++i) { run(0.32); tap(PAD, i % 3); } run(4); const before = grid(); hold(B.GLOBE, () => tap(PAD, 0)); run(3); check(grid() === before, `edited while saving: saved again (${grid()})`);
+});
+test('undo: copy, several erases, erase while playing', () => {
+  press(B.SEQ); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 1)); tap(PAD, 5); tap(PAD, 6); hold(B.SEQ, () => tap(PAD, 0)); hold(B.SEQ, () => hold(B.SHIFT, () => tap(PAD, 1))); hold(B.SEQ, () => tap(PAD, 1)); check(has(0), 'copied');
+  press(B.FX); check(has(5, 6), 'undo brings the target back: ' + grid());
+  tap(PAD, 1); hold(B.FX, () => { tap(PAD, 1); tap(PAD, 5); tap(PAD, 6); }); check(has(), 'three steps erased'); press(B.FX); check(has(1, 5, 6), 'one undo brings all three back: ' + grid());
+  tap(PAD, 12); press(B.PLAY); press(B.PARA); hold(B.FX, () => { down(PAD, 0); run(2.1); up(PAD, 0); }); press(B.SEQ); check(has(), 'erased while playing: ' + grid()); press(B.FX); check(has(1, 5, 6, 12), 'undone: ' + grid());
+});
+test('undo: knob edits on two tracks', () => {
+  press(B.SEQ); tap(PAD, 0); hold(B.PARA, () => tap(PAD, 1)); tap(PAD, 0); hold(B.PARA, () => tap(PAD, 0)); turn(0, 1); hold(B.PARA, () => tap(PAD, 1)); turn(0, 2); check(pad(0).startsWith('D4'), pad(0));
+  press(B.FX); check(pad(0).startsWith('C4'), 'undo is for the last track: ' + pad(0)); hold(B.PARA, () => tap(PAD, 0)); check(pad(0).startsWith('C#4'), 'the other keeps its edit: ' + pad(0));
+});
+test('undo: a take over a chain', () => {
+  press(B.SEQ); hold(B.SEQ, () => { down(PAD, 0); run(0.02); down(PAD, 1); run(0.02); up(PAD, 1); up(PAD, 0); }); press(B.PARA); press(B.REC); press(B.PLAY); run(2.5); tap(KEY, 0); run(2); tap(KEY, 2); press(B.REC); press(B.PLAY); let l = press(B.PLAY).concat(run(3.9)); check(ons(l, 1).length === 2, `recorded in both (${ons(l, 1).map(m => m.a)})`);
+  press(B.FX); l = run(4); check(!ons(l, 1).length, 'one undo removes both');
+});
+for (const [name, jitter] of [['2 ms', 0.002], ['6 ms', 0.006], ['bunched', -1]]) test('external clock with jitter ' + name, () => {
+  press(B.SEQ); for (const p of [0, 4, 8, 12]) tap(PAD, p); press(B.GLOBE); turn(0, 15); turn(1, jitter < 0 ? 2 : 1); press(B.GLOBE);
+  const from = jitter < 0 ? 2 : 1, tick = (b) => { new Uint8Array(c.memory.buffer, c.sim_file(), 1)[0] = b; c.sim_midi_from(from, 1); };
+  const period = 60 / 120 / 24, t0 = now, l = []; let n = 0; tick(0xfa);
+  const due = (i) => jitter < 0 ? Math.ceil((i * period) / 0.045) * 0.045 : i * period + (i % 2 ? jitter : -jitter);     // Bluetooth packets every 45 ms
+  while (now < t0 + 16) { while (due(n) <= now - t0) { tick(0xf8); ++n; } l.push(...run(128 / 44100)); }
+  const t = ons(l, 1, 60).map(m => m.t - t0), worst = Math.max(...t.slice(8).map((x, i) => Math.abs(x - (i + 8) * 0.5)));
+  check(t.length >= 31 && t.length <= 33, `32 beats (${t.length})`); check(worst < (jitter < 0 ? 0.06 : 0.02), `on the beat within ${(worst * 1000).toFixed(1)} ms`);
+});
+test('external clock changes tempo', () => {
+  press(B.SEQ); for (const p of [0, 4, 8, 12]) tap(PAD, p); press(B.GLOBE); turn(0, 15); turn(1, 1); press(B.GLOBE); send(0xfa);
+  let next = now, beat = 0, l = [], beats = [], n = 0; const t0 = now;
+  while (n < 24 * 24) { if (now >= next) { if (n % 24 === 0) beats.push(next); send(0xf8); ++n; next += 60 / (n < 192 ? 100 : 150) / 24; } l.push(...run(128 / 44100)); }
+  const t = ons(l, 1, 60).map(m => m.t); check(Math.abs(t.length - 24) <= 1, `beats ${t.length}`); check(Math.abs(t[22] - beats[22]) < 0.02, `settled again (${((t[22] - beats[22]) * 1000).toFixed(1)} ms)`);
+});
+test('controllers end where they started', () => {
+  event(PEDAL, 0, 127); run(0.02); let l = hold(B.PARA, () => tap(KEY, 4)); check(cc(l, 1, 64).some(m => !m.b), 'channel change releases the pedal'); event(PEDAL, 0, 0); run(0.02); hold(B.PARA, () => tap(KEY, 0));
+  press(B.GLOBE); turn(0, 21); down(KEY, 5); run(0.05); l = turn(1, -3); check(offs(l, 1, 53).length === 1, 'output change ends held notes'); up(KEY, 5); turn(1, 3); press(B.GLOBE);
+  event(FADER, 5, 0); event(FADER, 5, 90); run(0.02); l = hold(B.SHIFT, () => press(B.PLAY)); check(cc(l, 1, 1).some(m => !m.b), 'panic resets the mod wheel');
+  press(B.SEQ); press(B.SHIFT); down(PAD, 0); run(0.05); l = turn(0, 20); check(cc(l, 1, 74).some(m => m.b === 84), 'lock is heard while stopped'); up(PAD, 0); l = run(0.05); check(cc(l, 1, 74).some(m => m.b === 64), 'and goes back');
+});
+test('step entry sounds as heard', () => {
+  tap(PAD, 2); press(B.CHORD); press(B.SCALE); let l = tap(KEY, 0); check(ons(l, 10)[0].a === 36 && ons(l, 10).length === 1, 'lowest key = bass drum'); press(B.SEQ); down(PAD, 0); run(0.05); l = tap(KEY, 1); up(PAD, 0); const heard = ons(l, 10).map(m => m.a).join(); l = press(B.PLAY).concat(run(1.9)); check(ons(l, 10).map(m => m.a).join() === heard && heard === '37', `drum: heard ${heard}, plays ${ons(l, 10).map(m => m.a)}`); press(B.PLAY); press(B.CHORD); press(B.SCALE);
+  hold(B.PARA, () => tap(PAD, 0)); hold(B.SCALE, () => tap(KEY, 15)); down(PAD, 0); run(0.05); tap(KEY, 12); up(PAD, 0); l = press(B.PLAY).concat(run(1.9)); check(ons(l, 1).map(m => m.a).join() === '60', `transposed: plays ${ons(l, 1).map(m => m.a)}`);
+});
+test('a little early after the count-in', () => {
+  press(B.REC); down(BUTTON, B.PLAY, 1); up(BUTTON, B.PLAY); run(1.975); down(KEY, 12, 100); let l = run(0.3); up(KEY, 12); check(ons(l, 1).length <= 1, 'not doubled'); press(B.REC); run(2); l = run(2); check(ons(l, 1, 60).length === 1, `recorded (${ons(l, 1).length})`); press(B.SEQ); check(/^C4/.test(pad(0)), 'on step 1: ' + grid());
+});
+test('erase two keys', () => {
+  press(B.SEQ); for (const [p, k] of [[0, 0], [4, 4], [8, 7]]) { tap(KEY, k); tap(PAD, p); } press(B.PARA); press(B.PLAY); down(BUTTON, B.FX, 1); down(KEY, 0); down(KEY, 4); run(0.1); up(KEY, 0); run(2.2); up(KEY, 4); up(BUTTON, B.FX); press(B.SEQ); check(!pad(4).startsWith('E3') && pad(8).startsWith('G3'), grid());
+});
+test('page follows the sequence', () => {
+  press(B.SEQ); hold(B.SHIFT, () => turn(2, 48)); for (let i = 0; i < 3; ++i) press(B.RIGHT); check(pad(0) === '49', pad(0)); hold(B.SEQ, () => tap(PAD, 1)); check(pad(0) === '1', 'sequence 2 has one page: ' + grid());
+  hold(B.SEQ, () => tap(PAD, 0)); press(B.RIGHT); down(PAD, 3); run(0.05); hold(B.SHIFT, () => turn(2, -48)); up(PAD, 3); check(has(), 'shortened under a held pad: nothing toggles: ' + grid());
+});
+test('FX on the step page', () => {
+  press(B.SEQ); tap(PAD, 0); turn(1, 20); let l = press(B.PLAY).concat(run(1)); check(ons(l, 1)[0].b === 120, 'velocity 120'); hold(B.FX, () => turn(1, 1)); check(pad(0).startsWith('C4'), 'note kept'); l = run(2); check(ons(l, 1)[0].b === 100, 'FX + K2: normal velocity');
+  press(B.PLAY); tap(PAD, 1); hold(B.SHIFT, () => turn(2, 16)); press(B.FX); press(B.RIGHT); check(pad(0) === '17', 'undo leaves the length alone: ' + pad(0));
+});
+test('a long note while recording', () => {
+  press(B.REC); press(B.PLAY); run(2.2); down(KEY, 12, 100); let l = run(2.6); check(!ons(l, 1, 60).slice(1).length && !offs(l, 1, 60).length, 'not cut when the loop comes round'); up(KEY, 12);
+});
+test('chain and transpose are kept', () => {
+  press(B.SEQ); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 1)); tap(KEY, 14); tap(PAD, 0); hold(B.SEQ, () => { down(PAD, 0); run(0.02); down(PAD, 1); run(0.02); up(PAD, 1); up(PAD, 0); }); hold(B.SCALE, () => tap(KEY, 14)); save(); run(6); restart();
+  let l = press(B.PLAY).concat(run(3.9)); check(ons(l, 1).map(m => m.a).join() === '62,64', `after a restart: ${ons(l, 1).map(m => m.a)}`); run(0.5); press(B.PLAY); l = press(B.PLAY).concat(run(1)); check(ons(l, 1)[0].a === 62, 'the chain starts at its first sequence');
+});
+test('song steps aside for a sequence', () => {
+  press(B.SEQ); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 1)); tap(KEY, 14); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 0)); press(B.GLOBE); turn(0, 60); turn(1, 1); tap(PAD, 0); turn(5, 1); press(B.GLOBE); hold(B.SEQ, () => tap(PAD, 1)); const l = press(B.PLAY).concat(run(1.9)); check(ons(l, 1).map(m => m.a).join() === '62', `plays the chosen one (${ons(l, 1).map(m => m.a)})`);
+});
+test('P-6 names', () => { tap(PAD, 4); press(B.PATCH); check(pad(8).startsWith('A1') && pad(14).startsWith('B1'), `${pad(8)} ${pad(14)}`); });
 section = 'installer'; boot(); c.sim_seqadv_sound(3);
 { const render = run;
 // Installer sample check (app/transfer.c): the page's project-library

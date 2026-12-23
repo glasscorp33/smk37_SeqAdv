@@ -299,7 +299,7 @@ static void test_editing(void)
     seq_lane_clear(0, 0, 45); CHECK(seq_step_notes(0, 0, 127) == 0 && seq_step_notes(0, 0, 3) == 15);
     seq_lock_clear(0, 0, 5); CHECK(seq_lock_get(0, 0, 3, 5) == -1);
     seq_step_clear(0, 0, 3); CHECK(seq_step_first(0, 0, 3) == SEQ_NIL && seq_pattern(0, 0)->count == 1);
-    seq_pattern_clear(0, 0); CHECK(seq_first(0, 0) == SEQ_NIL && seq_free_events() == SEQ_EVENTS);
+    seq_pattern_clear(0, 0); CHECK(seq_first(0, 0) == SEQ_NIL && seq_free_events() + seq_undo_events() == SEQ_EVENTS);
     audit();
 }
 
@@ -601,7 +601,7 @@ static void test_record(void)
     stop_clean();
     reset(); seq_set_swing(5); seq_set_record_grid(24, 100); seq_start(); run(33);
     id = seq_record_on(0, 60, 90); CHECK((seq_event(id)->step & 127) == 1 && seq_event_nudge(id) == 0);
-    run(100); run_to(384 + 40); EXPECT_ONS(60, 420);
+    run(10); seq_record_off(0, 60); run(90); run_to(384 + 40); EXPECT_ONS(60, 420);
     stop_clean();
     reset(); seq_set_record_grid(48, 100); seq_start(); run(61);
     id = seq_record_on(0, 60, 90); CHECK((seq_event(id)->step & 127) == 2 && seq_event_nudge(id) == 0);
@@ -874,40 +874,309 @@ static void test_copy_undo(void)
     seq_set_length(0, 0, 65); CHECK(seq_pattern_double(0, 0) == -1);
     audit();
     seq_sequence_clear(2); CHECK(!seq_pattern(0, 2)->count && seq_pattern(0, 2)->length == 8);
-    /* Undo and redo. */
+}
+
+/* ---- Snapshots of every pattern, through the public API ---- */
+struct shot {
+    uint16_t count[256]; uint8_t length[256], rate[256];
+    unsigned used;
+    uint8_t e[SEQ_EVENTS][6];
+};
+static struct shot shot_a, shot_b, shot_c, shot_d;
+static void snap(struct shot *o)
+{
+    memset(o, 0, sizeof *o);
+    for (unsigned n = 0; n < 256; ++n) {
+        const struct seq_pattern *p = seq_pattern(n % 16, n / 16);
+        o->count[n] = p->count; o->length[n] = p->length; o->rate[n] = p->rate;
+        for (unsigned id = p->head; id != SEQ_NIL; id = seq_event(id)->next) {
+            const struct seq_event *e = seq_event(id);
+            uint8_t *d = o->e[o->used++];
+            d[0] = e->step & 127; d[1] = e->note; d[2] = e->velocity; d[3] = e->gate; d[4] = e->timing; d[5] = e->cond;
+        }
+    }
+}
+static int same_events(const struct shot *x, const struct shot *y)
+{ return x->used == y->used && !memcmp(x->count, y->count, sizeof x->count) && !memcmp(x->e, y->e, 6 * x->used); }
+static int same_shot(const struct shot *x, const struct shot *y)
+{ return same_events(x, y) && !memcmp(x->length, y->length, 256) && !memcmp(x->rate, y->rate, 256); }
+static uint32_t pattern_hash(void)
+{
+    uint32_t h = 2166136261U;
+    for (unsigned n = 0; n < 16 * 16; ++n)
+        for (unsigned id = seq_first(n % 16, n / 16); id != SEQ_NIL; id = seq_event(id)->next) {
+            const struct seq_event *e = seq_event(id);
+            const uint8_t d[7] = {(uint8_t)n, (uint8_t)(e->step & 127), e->note, e->velocity, e->gate, e->timing, e->cond};
+            for (unsigned i = 0; i < 7; ++i) h = (h ^ d[i]) * 16777619U;
+        }
+    return h;
+}
+
+static void test_undo(void)
+{
+    /* One gesture over several patterns of several sequences; redo. */
     reset();
-    add(0, 0, 60, 6);
     CHECK(!seq_can_undo() && seq_undo() == -1);
-    CHECK(seq_undo_mark(0, 0) == 0 && seq_can_undo() && seq_undo_events() == 1);
-    add(0, 1, 61, 6); seq_set_length(0, 0, 7); audit();
-    CHECK(seq_undo() == 0 && seq_pattern(0, 0)->count == 1 && seq_pattern(0, 0)->length == 16);
-    CHECK(seq_undo() == 0 && seq_pattern(0, 0)->count == 2 && seq_pattern(0, 0)->length == 7);
-    audit();
-    CHECK(seq_undo_mark(SEQ_TRACKS, 0) == 0 && seq_undo_events() == 2);
-    seq_sequence_clear(0); add(5, 0, 1, 1);
-    CHECK(seq_undo() == 0 && seq_pattern(0, 0)->count == 2 && !seq_pattern(5, 0)->count);
-    CHECK(seq_undo_mark(17, 0) == -1 && !seq_can_undo());
-    /* Pool shortage. */
+    add(0, 0, 60, 6); (void)seq_note_add(3, 5, 1, 61, 100, 6); (void)seq_lock_set(2, 1, 2, 3, 4, 0, 1);
+    snap(&shot_a);
+    seq_undo_begin(); CHECK(seq_can_undo());        /* announcing drops nothing */
+    add(0, 1, 62, 6); (void)seq_note_add(3, 5, 1, 61, 5, 6); seq_lock_clear(2, 1, 3);
+    (void)seq_note_add(9, 15, 7, 63, 100, 6);
+    snap(&shot_b); audit();
+    CHECK(seq_undo_events() == 3 + 4);              /* three stored events, one record per pattern */
+    CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_a, &shot_c)); audit();
+    CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_b, &shot_c)); audit();
+    CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_a, &shot_c));
+    /* The first edit after an undo starts a new group by itself. */
+    add(0, 2, 70, 6); CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_a, &shot_c));
+    /* Edits that change nothing leave the stored gesture alone. */
     reset();
-    fill_pool(0, SEQ_EVENTS - 10);
-    CHECK(seq_undo_mark(0, 0) == -1 && !seq_can_undo() && seq_free_events() == 10);
-    CHECK(seq_sequence_copy(0, 1) == -1 && !seq_pattern(0, 1)->count);
+    unsigned id = add(0, 0, 60, 6); (void)seq_lock_set(0, 0, 0, 1, 5, 0, 1); (void)seq_note_add(1, 0, 0, 50, 100, 6);
+    CHECK(seq_pattern_copy(1, 0, 1, 1) == 0);
+    seq_undo_begin(); add(2, 0, 61, 6); snap(&shot_a);
+    seq_undo_begin();
+    uint32_t rev = seq_revision();
+    CHECK(seq_note_add(0, 0, 0, 60, 100, 6) == id);
+    seq_note_change(0, 0, id, 100, 6, 0, 1, 100); seq_note_change(0, 0, id, -1000, -1000, -1000, -1000, -1000);
+    CHECK(seq_lock_set(0, 0, 0, 1, 5, 0, 1) != SEQ_NIL);
+    seq_remove(0, 0, 9999); seq_step_clear(0, 0, 9); seq_lane_clear(0, 0, 99); seq_lock_clear(0, 0, 7);
+    seq_pattern_clear(8, 8); seq_sequence_clear(9);
+    CHECK(seq_pattern_copy(1, 0, 1, 1) == 0 && seq_pattern_copy(7, 7, 8, 8) == 0 && seq_sequence_copy(9, 10) == 0);
+    CHECK(seq_note_add(0, 0, 0, 200, 1, 1) == SEQ_NIL);
+    CHECK(seq_revision() == rev);
+    snap(&shot_b); CHECK(same_shot(&shot_a, &shot_b));
+    CHECK(!seq_undo() && !seq_pattern(2, 0)->count && seq_pattern(0, 0)->count == 2);
+    /* Length and rate: not part of a gesture... */
+    reset(); add(0, 0, 60, 6);
+    seq_undo_begin(); seq_set_length(0, 0, 8); CHECK(!seq_set_rate(0, 0, 48)); add(0, 1, 61, 6);
+    CHECK(!seq_undo() && seq_pattern(0, 0)->count == 1 && seq_pattern(0, 0)->length == 8 && seq_pattern(0, 0)->rate == 48);
+    /* ...unless a doubling or a copy changed them. */
+    seq_undo_begin(); add(0, 2, 62, 6); CHECK(!seq_pattern_double(0, 0) && seq_pattern(0, 0)->length == 16);
+    CHECK(!seq_undo() && seq_pattern(0, 0)->length == 8 && seq_pattern(0, 0)->count == 1);
+    CHECK(!seq_undo() && seq_pattern(0, 0)->length == 16 && seq_pattern(0, 0)->count == 4);
+    CHECK(!seq_undo());
+    seq_undo_begin(); add(0, 3, 63, 6); seq_set_length(0, 0, 5);
+    CHECK(!seq_pattern_copy(1, 1, 0, 0) && seq_pattern(0, 0)->length == 16 && seq_pattern(0, 0)->rate == 24);
+    CHECK(!seq_undo() && seq_pattern(0, 0)->length == 5 && seq_pattern(0, 0)->rate == 48 && seq_pattern(0, 0)->count == 1);
+    /* Empty pattern doubled: only the length. */
+    seq_undo_begin(); CHECK(!seq_pattern_double(4, 4) && seq_pattern(4, 4)->length == 32);
+    CHECK(!seq_undo() && seq_pattern(4, 4)->length == 16);
+    /* Whole sequences. */
+    reset();
+    for (unsigned t = 0; t < 16; ++t) { add(t, t, 40 + t, 6); (void)seq_note_add(t, 1, 0, 90, 100, 6); }
+    snap(&shot_a); seq_undo_begin();
+    CHECK(!seq_sequence_copy(0, 1)); snap(&shot_b);
+    CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_a, &shot_c));
+    CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_b, &shot_c)); audit();
+    seq_undo_begin(); seq_sequence_clear(0); seq_sequence_clear(1);
+    CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_b, &shot_c));
+
+    /* Pool shortage: the copy does not fit, the edit goes on without undo. */
+    reset();
+    fill_pool(0, SEQ_EVENTS - 100);                 /* 96 events per pattern */
+    seq_undo_begin(); add(15, 0, 127, 6); CHECK(seq_can_undo()); audit();
+    seq_undo_begin(); add(14, 15, 1, 6); CHECK(seq_can_undo());
+    seq_pattern_clear(0, 0);                        /* 97 needed, about 96 free */
+    CHECK(!seq_pattern(0, 0)->count && !seq_can_undo() && seq_free_events() > 1536);
     for (unsigned i = 0; i < 8; ++i) add(0, 100, i, 6);
-    CHECK(seq_note_add(15, 15, 0, 1, 1, 1) != SEQ_NIL);
-    CHECK(seq_undo_mark(15, 15) == 0 && seq_free_events() == 0 && seq_undo_events() == 1);
-    CHECK(seq_note_add(15, 15, 0, 2, 1, 1) != SEQ_NIL && !seq_can_undo());      /* undo gave way */
+    seq_undo_begin();
+    fill_pool(8, seq_free_events() / 2);
     audit();
-    CHECK(seq_note_add(15, 15, 0, 3, 1, 1) == SEQ_NIL && seq_lock_set(15, 15, 0, 1, 1, 0, 0) == SEQ_NIL);
-    CHECK(seq_pattern_copy(0, 0, 15, 15) == -1 && seq_pattern(15, 15)->count == 2);
-    CHECK(seq_pattern_double(15, 15) == -1 && seq_pattern(15, 15)->length == 16);
-    CHECK(seq_pattern_copy(1, 0, 0, 0) == 0);       /* over a target of the same size */
-    seq_start(); CHECK(seq_record_on(0, 99, 1) == SEQ_NIL); seq_record_control(0, 1, 1); run(10); seq_stop();
+    reset();
+    fill_pool(0, SEQ_EVENTS - 50);
+    seq_undo_begin(); add(15, 15, 1, 6); CHECK(seq_can_undo() && seq_undo_events() == 1);
+    seq_pattern_clear(0, 0);                        /* does not fit: the whole group goes */
+    CHECK(!seq_can_undo() && seq_undo() == -1 && !seq_pattern(0, 0)->count && !seq_undo_events());
+    add(15, 15, 2, 6); seq_step_clear(1, 0, 0); CHECK(!seq_can_undo());     /* nor is a partial one begun */
+    seq_undo_begin(); add(15, 15, 3, 6); CHECK(seq_can_undo()); CHECK(!seq_undo() && seq_find(15, 0, 15, 3) == SEQ_NIL);
     audit();
-    /* Undo while playing. */
-    reset(); add(0, 0, 60, 96); seq_start(); run(5);
-    CHECK(!seq_undo_mark(SEQ_TRACKS, 0)); seq_pattern_clear(0, 0); add(0, 1, 61, 96); run(30);
-    CHECK(!seq_undo()); run_to(400); EXPECT_ONS(60, 0, 384);
-    stop_clean(); audit();
+    /* An edit that needs the room takes it from the undo store. */
+    reset();
+    for (unsigned i = 0; i < 16; ++i) add(0, 0, i, 6);
+    fill_pool(1, SEQ_EVENTS - 16 - 40);
+    seq_undo_begin(); seq_note_change(0, 0, seq_find(0, 0, 0, 3), 9, -1000, -1000, -1000, -1000);
+    CHECK(seq_can_undo() && seq_undo_events() == 17);
+    unsigned room = seq_free_events();
+    for (unsigned i = 0; i < room; ++i) add(0, 1 + i / 16, i % 16, 6);
+    CHECK(!seq_free_events() && seq_can_undo());
+    add(0, 90, 1, 6); CHECK(!seq_can_undo() && seq_free_events() == 16);
+    audit();
+    seq_undo_begin();
+    while (seq_free_events()) (void)seq_note_add(15, 15, seq_free_events() % 128, seq_free_events() / 128, 1, 1);
+    audit();
+    CHECK(seq_note_add(14, 14, 0, 1, 1, 1) != SEQ_NIL || !seq_can_undo());
+    audit();
+}
+
+/* A recording take, erasing and movements are each undone as one gesture, also while playing. */
+static void test_undo_live(void)
+{
+    static const unsigned four[] = {4, 4};
+    reset(); make_sequences(2, four, 2); (void)seq_lock_set(0, 0, 1, 1, 5, 0, 0);
+    snap(&shot_a);
+    seq_chain(0, 0, 1); seq_start(); seq_undo_begin(); run(30);
+    (void)seq_record_on(0, 60, 90); run(10); seq_record_off(0, 60);
+    seq_record_control(1, 2, 3); run(80);
+    CHECK(seq_current(0) == 1);
+    (void)seq_record_on(1, 61, 90); seq_record_control(0, 2, 9); seq_record_control(0, 2, 10); run(2);
+    snap(&shot_b); CHECK(!same_events(&shot_a, &shot_b));
+    CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_a, &shot_c)); audit();
+    seq_record_off(1, 61); seq_record_control(0, 2, 11); run(3);        /* a new group */
+    CHECK(seq_lock_get(0, seq_current(0), seq_position(0), 2) == 11);
+    CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_a, &shot_c));
+    run(200); stop_clean(); audit();
+    /* The note held at the undo is closed first, so redo brings it back complete. */
+    reset(); seq_start(); run(1); (void)seq_record_on(0, 60, 90); run(50);
+    CHECK(!seq_undo() && !seq_pattern(0, 0)->count);
+    CHECK(!seq_undo() && seq_gate_ticks(seq_event(seq_first(0, 0))->gate) == 50);
+    run(400); stop_clean();
+    /* Erase while playing, undone while still held down. */
+    reset(); for (unsigned s = 0; s < 16; ++s) add(0, s, 60, 2);
+    snap(&shot_a); seq_start(); seq_undo_begin(); seq_erase(0, 60, 1); run(100);
+    CHECK(seq_pattern(0, 0)->count == 11);
+    CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_a, &shot_c));
+    CHECK(!seq_undo() && seq_pattern(0, 0)->count == 11 && !seq_undo());
+    run(48); CHECK(seq_pattern(0, 0)->count == 13); seq_erase(0, -1, 0);    /* steps 4 to 6 */
+    CHECK(!seq_undo() && seq_pattern(0, 0)->count == 16);
+    run(400); stop_clean(); audit();
+}
+
+/* Random gestures against reference copies; also: every change moves the revision. */
+static void random_change(void)
+{
+    static const unsigned t_of[] = {0, 1, 7, 15}, sq_of[] = {0, 2, 15};
+    unsigned t = t_of[rnd(4)], sq = sq_of[rnd(3)], step = rnd(3) ? rnd(8) : rnd(128);
+    unsigned id = seq_step_first(t, sq, step);
+    switch (rnd(16)) {
+    case 0: case 1: case 2: (void)seq_note_add(t, sq, step, 30 + rnd(8), 1 + rnd(3), 1 + rnd(3)); break;
+    case 3: if (id != SEQ_NIL) seq_note_change(t, sq, id, 1 + (int)rnd(3), -1000, rnd(2) ? -1000 : (int)rnd(3), -1000, -1000); break;
+    case 4: (void)seq_lock_set(t, sq, step, rnd(3), rnd(3), rnd(3), (int)rnd(2)); break;
+    case 5: if (id != SEQ_NIL) seq_remove(t, sq, id); break;
+    case 6: seq_step_clear(t, sq, step); break;
+    case 7: seq_lane_clear(t, sq, 30 + rnd(8)); break;
+    case 8: seq_lock_clear(t, sq, rnd(3)); break;
+    case 9: if (!rnd(3)) seq_pattern_clear(t, sq); break;
+    case 10: (void)seq_pattern_copy(t, sq, t_of[rnd(4)], sq_of[rnd(3)]); break;
+    case 11: if (!rnd(4)) (void)seq_sequence_copy(sq, sq_of[rnd(3)]); break;
+    case 12: if (!rnd(4)) seq_sequence_clear(sq); break;
+    case 13: if (!rnd(4)) (void)seq_pattern_double(t, sq); break;
+    default: break;
+    }
+}
+static void test_undo_random(void)
+{
+    for (unsigned round = 0; round < 20; ++round) {
+        reset(); rng = 4000 + round;
+        int stored = 0;
+        for (unsigned g = 0; g < 120; ++g) {
+            snap(&shot_a);                              /* start of the gesture */
+            seq_undo_begin();
+            uint32_t first = seq_revision();
+            for (unsigned k = rnd(8); k--;) {
+                uint32_t rev = seq_revision(), hash = pattern_hash();
+                random_change();
+                if (pattern_hash() != hash) CHECK(seq_revision() != rev);
+            }
+            if (seq_revision() != first) { shot_d = shot_a; stored = 1; }  /* shot_d: what undo gives */
+            snap(&shot_b); audit();
+            CHECK(seq_can_undo() == stored);
+            if (!stored) continue;
+            uint32_t rev = seq_revision(), hash = pattern_hash();
+            CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_c, &shot_d)); audit();
+            if (pattern_hash() != hash) CHECK(seq_revision() != rev);
+            if (rnd(2)) { CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_c, &shot_b)); }
+            else shot_d = shot_b;                       /* left undone: undo would now redo */
+        }
+    }
+    /* Gestures made of playing, recording and erasing. */
+    for (unsigned round = 0; round < 12; ++round) {
+        reset(); rng = 6000 + round;
+        for (unsigned i = 0; i < 300; ++i) (void)seq_note_add(rnd(3), rnd(2), rnd(16), 30 + rnd(8), 1 + rnd(127), 1 + rnd(40));
+        seq_chain(0, 0, 1); seq_start();
+        for (unsigned g = 0; g < 40; ++g) {
+            seq_undo_begin(); snap(&shot_a);
+            uint32_t first = seq_revision();
+            for (unsigned k = 0; k < 300; ++k) {
+                uint32_t rev = seq_revision(), hash = pattern_hash();
+                if (!rnd(12)) switch (rnd(7)) {
+                    case 0: (void)seq_record_on(rnd(3), 30 + rnd(8), 1 + rnd(127)); break;
+                    case 1: seq_record_off(rnd(3), 30 + rnd(8)); break;
+                    case 2: seq_record_control(rnd(3), rnd(3), rnd(128)); break;
+                    case 3: seq_erase(rnd(3), rnd(2) ? (int)(30 + rnd(8)) : -1, !rnd(3)); break;
+                    default: random_change(); break;
+                }
+                tick1();
+                if (pattern_hash() != hash) CHECK(seq_revision() != rev);
+                if (count > LOG_MAX / 2) clear_log();
+                ncontrols = 0;
+            }
+            for (unsigned t = 0; t < 3; ++t) { seq_erase(t, -1, 0); for (unsigned n = 30; n < 38; ++n) seq_record_off(t, n); }
+            for (unsigned t = 0; t < 3; ++t) for (unsigned n = 0; n < 3; ++n) seq_record_control_end(t, n);
+            audit();
+            if (seq_revision() == first) continue;
+            CHECK(seq_can_undo());
+            snap(&shot_b);
+            CHECK(!seq_undo()); snap(&shot_c); CHECK(same_events(&shot_c, &shot_a)); audit();
+            CHECK(!seq_undo()); snap(&shot_c); CHECK(same_shot(&shot_c, &shot_b));
+        }
+        stop_clean(); audit();
+    }
+}
+
+static void test_review(void)
+{
+    uint32_t t[16];
+    /* A held key is not doubled by its own recording. */
+    reset(); seq_start(); run(20);
+    unsigned id = seq_record_on(0, 60, 90);
+    run(1000); CHECK(!ons_of(60));
+    seq_record_off(0, 60);
+    CHECK(seq_gate_ticks(seq_event(id)->gate) == 372);      /* at most 383; long gates come in 12s */
+    run_to(1200); CHECK(ons_of(60) == 1);
+    stop_clean();
+    reset(); seq_set_length(0, 0, 2); add(0, 0, 61, 2); seq_start(); run(20);
+    id = seq_record_on(0, 60, 90); run(300); CHECK(!ons_of(60) && ons_of(61) > 3);
+    seq_record_off(0, 60); CHECK(seq_gate_ticks(seq_event(id)->gate) == 47); run(100); CHECK(ons_of(60) == 2); stop_clean();
+    reset(); seq_start(); run(20);
+    for (unsigned n = 0; n < 32; ++n) (void)seq_record_on(0, 40 + n % 16, 90), (void)seq_record_on(1, 40 + n % 16, 90);
+    run(800); CHECK(!ons);
+    for (unsigned n = 0; n < 16; ++n) { seq_record_off(0, 40 + n); seq_record_off(1, 40 + n); }
+    stop_clean();
+    /* Recorded between start and the first tick. */
+    for (unsigned v = 0; v < 3; ++v) {
+        reset(); seq_set_swing(5); if (v == 1) seq_set_record_grid(0, 0); if (v == 2) seq_set_length(0, 0, 1);
+        seq_start();
+        id = seq_record_on(0, 60, 90);
+        CHECK(id != SEQ_NIL && (seq_event(id)->step & 127) == 0 && seq_event_nudge(id) == 0);
+        run(10); CHECK(!ons_of(60));
+        seq_record_off(0, 60); CHECK(seq_gate_ticks(seq_event(id)->gate) == 12);
+        run(v == 2 ? 24 : 400); CHECK(ons_of(60) == 1 && on_ticks(-1, 60, t, 1) && t[0] == (v == 2 ? 24U : 384U));
+        stop_clean();
+    }
+    reset(); seq_start(); id = seq_record_on(0, 60, 90); seq_record_off(0, 60); run(10);
+    CHECK(!ons_of(60) && seq_gate_ticks(seq_event(id)->gate) == 12); stop_clean();
+    /* A chain starts at its first sequence. */
+    for (unsigned free = 0; free < 2; ++free) {
+        static const unsigned four[] = {4, 4, 4, 4};
+        reset(); make_sequences(2, four, 4); seq_set_free((int)free);
+        seq_chain(0, 1, 3); seq_start(); run(96 * 2 + 5); CHECK(seq_current(0) == 3);
+        seq_stop(); clear_log(); seq_start(); CHECK(seq_current(0) == 1); run(1);
+        CHECK(on_ticks(0, 21, t, 16) == 1 && t[0] == 0 && !on_ticks(0, 23, NULL, 0));
+        CHECK(seq_current(1) == (free ? 0U : 1U));
+        run(100); seq_start(); CHECK(seq_current(0) == 1);      /* also on a restart */
+        stop_clean();
+    }
+    /* Selecting while stopped leaves song mode, too. */
+    reset(); CHECK(!seq_song_insert(0, 1, 1)); seq_song_mode(1); seq_select(0, 2);
+    CHECK(!seq_song_on() && seq_current(0) == 2); seq_start(); CHECK(seq_current(0) == 2); seq_stop();
+    seq_song_mode(1); seq_chain(0, 3, 4); CHECK(!seq_song_on()); seq_start(); CHECK(seq_current(0) == 3); stop_clean();
+    /* Ending one note's erase leaves the others. */
+    reset(); for (unsigned s = 0; s < 16; ++s) { add(0, s, 60, 2); add(0, s, 61, 2); add(0, s, 62, 2); }
+    seq_start(); seq_erase(0, 60, 1); seq_erase(0, 61, 1); run(4 * 24); seq_erase(0, 60, 0); run(4 * 24);
+    CHECK(!ons_of(61) && ons_of(60) == 4 && ons_of(62) == 8);
+    seq_erase(0, -1, 1); seq_erase(0, 61, 0); run(24); CHECK(seq_step_notes(0, 0, 8) == 0);
+    seq_erase(0, -1, 0); run(7 * 24);
+    CHECK(seq_step_notes(0, 0, 12) == 3 && ons_of(62) == 8 + 7); stop_clean();
 }
 
 /* ---- Random runs ---- */
@@ -930,7 +1199,7 @@ static void random_edit(void)
     case 12: if (!rnd(8)) (void)seq_sequence_copy(sq, rnd(3)); break;
     case 13: if (!rnd(8)) seq_sequence_clear(sq); break;
     case 14: (void)seq_pattern_double(t, sq); break;
-    case 15: (void)seq_undo_mark(rnd(4) ? t : 16, sq); break;
+    case 15: seq_undo_begin(); break;
     case 16: (void)seq_undo(); break;
     case 17: seq_set_length(t, sq, rnd(3) ? 1 + rnd(20) : 1 + rnd(128)); break;
     case 18: (void)seq_set_rate(t, sq, rates[rnd(8)]); break;
@@ -981,6 +1250,7 @@ static void test_random(void)
         reset(); rng = 1000 + round; seq_seed(round);
         for (unsigned i = 0; i < 3000; ++i)
             (void)seq_note_add(rnd(16), rnd(3), rnd(32), 30 + rnd(30), 1 + rnd(127), 1 + rnd(60));
+        seq_undo_begin(); (void)seq_note_add(0, 0, 0, 1, 1, 1);  /* so that a random undo does not remove all that */
         seq_start();
         for (unsigned k = 0; k < 8000; ++k) {
             tick1();
@@ -998,7 +1268,6 @@ static void test_random(void)
         stop_clean();
         CHECK(ons > 500);
         /* The free list is whole: everything can be allocated again. */
-        (void)seq_undo_mark(16, 15);
         for (unsigned s = 0; s < SEQ_SEQUENCES; ++s) seq_sequence_clear(s);
         fill_pool(0, SEQ_EVENTS);
         CHECK(seq_free_events() == 0);
@@ -1045,7 +1314,7 @@ static void test_stream(void)
         reset(); rng = 7000 + round;
         random_project(round < 2 ? 0 : 3000);
         if (round == 1) { fill_pool(0, SEQ_EVENTS); for (unsigned i = 0; i < SEQ_SONG; ++i) (void)seq_song_insert(i, i, 99); }
-        if (round == 2) { (void)seq_undo_mark(16, 0); seq_start(); run(100); (void)seq_record_on(0, 3, 3); }
+        if (round == 2) { seq_undo_begin(); seq_start(); run(100); (void)seq_record_on(0, 3, 3); }
         unsigned a = save_to(stream_a, round % 3 ? 0 : 4096);
         uint32_t r = seq_revision();
         CHECK(seq_save_size() == a && seq_revision() == r);
@@ -1073,7 +1342,11 @@ static void test_stream(void)
     stream_a[a] = 0;
     CHECK(load_from(stream_a, a + 1, 3) == -1);
     seq_load_begin(); CHECK(seq_load_write(stream_a, a) == 0 && seq_load_write(stream_a, 1) == -1 && seq_load_end() == -1);
-    CHECK(load_from(stream_a, a, 0) == 0 && seq_pattern(0, 0)->count == 1);
+    uint32_t rev = seq_revision();
+    CHECK(load_from(stream_a, a, 0) == 0 && seq_pattern(0, 0)->count == 1 && seq_revision() != rev);
+    rev = seq_revision();
+    CHECK(load_from(stream_a, a - 1, 0) == -1 && seq_revision() != rev);
+    CHECK(load_from(stream_a, a, 0) == 0);
     CHECK(seq_load_end() == -1 && seq_pattern(0, 0)->count == 1);
 }
 /* Corrupted streams: rejected ones leave the empty project, accepted ones are sane. */
@@ -1129,6 +1402,11 @@ static uint32_t worst(unsigned ticks, void (*each)(unsigned))
     return top;
 }
 static void rerecord(unsigned i) { for (unsigned t = 0; t < 16; ++t) seq_record_control(t, 1 + i % 2, i % 128); }
+static uint32_t erase_all_tracks(void)
+{
+    for (unsigned t = 0; t < 16; ++t) seq_erase(t, -1, 1);
+    return 0;
+}
 static void crowd(void)
 {
     /* Two full steps (16 notes, 64 locks) of as many tracks as the pool holds, the rest in notes. */
@@ -1156,6 +1434,13 @@ static void measure(void)
     for (unsigned t = 0; t < 16; ++t) seq_set_length(t, 0, 128);
     printf(", full pool re-walk after edits %u", (unsigned)worst(1, NULL));
     printf("\n");
+    seq_stop(); reset();
+    /* 16 patterns of 384 events: the first change of each copies it, the next gesture drops those copies. */
+    for (unsigned t = 0; t < 16; ++t) for (unsigned i = 0; i < 384; ++i) (void)seq_note_add(t, 0, i / 3, i % 3, 1, 1);
+    seq_start(); run(23); seq_undo_begin(); (void)erase_all_tracks();
+    printf("undo: first erase on 16 patterns of 384 events %u", (unsigned)worst(1, NULL));
+    run(23); seq_undo_begin();
+    printf(", next gesture (drop and copy again) %u\n", (unsigned)worst(2, NULL));
     seq_stop();
 }
 #endif
@@ -1183,6 +1468,10 @@ int main(int argc, char **argv)
     test_song();
     test_beat_repeat();
     test_copy_undo();
+    test_undo();
+    test_undo_live();
+    test_review();
+    test_undo_random();
     test_random();
     test_stream();
     test_corrupt(argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 200000);

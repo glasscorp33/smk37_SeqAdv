@@ -92,10 +92,9 @@ static void rm_pattern_restore(void)
     const struct seq_pattern *p = seq_pattern(rm.a, rm.b);
     /* Only when it is still ours: if it was undone or edited on the panel
      * meanwhile, a second undo would bring the half-written one back. */
-    if (p->count == rm.index && p->length == rm.length && p->rate == rm.rate &&
-        seq_can_undo() && seq_undo_events() == rm.old_count) {
-        (void)seq_undo();
-        (void)seq_undo_mark(rm.a, rm.b);        /* undo must not bring back the half */
+    if (p->count == rm.index && p->length == rm.length && p->rate == rm.rate) {
+        if (seq_can_undo() && seq_undo_events() == rm.old_count + 1U) (void)seq_undo();     /* one more for the pattern itself */
+        seq_undo_forget();
     }
     rm_fix_view();
 }
@@ -266,9 +265,10 @@ static unsigned rm_pattern_begin(const uint8_t *data, unsigned bytes)
         rm.total != RM_PATTERN_HEAD + (uint32_t)count * RM_EVENT) return RM_INVALID;
     if (sq.rec && seq_running() && seq_current(rm.a) == rm.b) return RM_BUSY;   /* being recorded into */
     rm.old_count = seq_pattern(rm.a, rm.b)->count;
-    if (seq_undo_mark(rm.a, rm.b)) return RM_NO_ROOM;
+    /* Room for the new content and for the old one as undo copy. */
+    if (seq_free_events() + seq_undo_events() < (count > rm.old_count ? count : rm.old_count) + 1U) return RM_NO_ROOM;
+    seq_undo_begin(); seq_undo_shape(rm.a, rm.b);
     seq_pattern_clear(rm.a, rm.b);
-    if (seq_free_events() < count) { (void)seq_undo(); return RM_NO_ROOM; }
     seq_set_length(rm.a, rm.b, length);
     (void)seq_set_rate(rm.a, rm.b, rate);
     rm.length = (uint8_t)length; rm.rate = (uint8_t)rate; rm.count = (uint16_t)count;
@@ -285,17 +285,17 @@ static unsigned rm_pattern_begin(const uint8_t *data, unsigned bytes)
 static unsigned rm_backup(void)
 {
     if (sq_playing()) return RM_BUSY;
-    if (sq.saving || sq.save_wanted) return seqadv_clock.running ? RM_BUSY : RM_PENDING;
+    if (sq.saving || sq.want_slot != SQ_NONE) return seqadv_clock.running ? RM_BUSY : RM_PENDING;
     if (rm.backup) {
         rm.backup = 0;
-        return sq.saved_revision == seq_revision() && sq.saved_check == sq_project_check() ? RM_OK : RM_BUSY;
+        return sq.work_revision == seq_revision() && sq.work_check == sq_project_check() ? RM_OK : RM_BUSY;
     }
     if (!sq.store_ok) return RM_NO_ROOM;        /* nothing to come back to */
     sq_all_off(); seqadv_clock.running = 0;
+    sq.run_check = sq_project_check(); sq.run_revision = seq_revision();
     sq_stream_at = 0; seq_save_begin();
     struct store_stream stream = {(uint32_t)sizeof pr + seq_save_size(), sq_stream_read};
     if (store_save_begin(SQ_WORK_SLOT, "PROJECT WORK", &stream)) return RM_NO_ROOM;
-    sq.saved_revision = seq_revision(); sq.saved_check = sq_project_check();
     sq.saving = 1; sq.save_slot = SQ_WORK_SLOT; rm.backup = 1;
     return RM_PENDING;
 }
@@ -318,7 +318,7 @@ static unsigned rm_project_finish(void)
     rm_release();
     sq_tempo(pr.bpm_low | pr.bpm_high << 8);
     sq_apply(); sq_apply_sense(); sq_track_reset();
-    sq.saved_revision = ~seq_revision();    /* autosave stores the new work */
+    sq.work_revision = sq.kept_revision = ~seq_revision();    /* autosave stores the new work */
     sq.dirty = 0;
     sq_toast("EDITOR", "PROJECT", -1);
     return RM_OK;

@@ -90,7 +90,7 @@ static const uint16_t scale_mask[PLAY_SCALES] = {      /* bit n: n semitones abo
 static const char scale_names[PLAY_SCALES][6] = {
     "OFF", "MAJ", "MIN", "DOR", "PHRY", "LYD", "MIXO", "HMIN", "MMIN", "PEN+", "PEN-", "BLUE", "WHOL", "DIM", "HIRA", "SPAN" };
 static const char chord_names[PLAY_CHORDS][6] = {
-    "OFF", "TRI", "7TH", "MAJ", "MIN", "SUS2", "SUS4", "POWER", "MAJ7", "MIN7", "DOM7", "MIN9", "DIM", "AUG", "OCT", "MEMO" };
+    "OFF", "TRI", "7TH", "MAJ", "MIN", "SUS2", "SUS4", "PWR", "MAJ7", "MIN7", "DOM7", "MIN9", "DIM", "AUG", "OCT", "MEMO" };
 /* Semitones above the played note; a 0 after the first entry ends the chord. */
 static const uint8_t chord_shape[PLAY_CHORD_MEMORY][PLAY_CHORD] = {
     { 0 }, { 0, 4, 7 }, { 0, 4, 7, 11 }, { 0, 4, 7 }, { 0, 3, 7 }, { 0, 2, 7 }, { 0, 5, 7 }, { 0, 7, 12 },

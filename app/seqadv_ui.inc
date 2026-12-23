@@ -90,7 +90,8 @@ struct sq_project {
     uint8_t key_curve, key_fixed, pad_curve, pad_fixed, pad_sense, key_lock, pressure;
     uint8_t fader_jump, transpose_latch, clock_in, pad_layout, gate, slot;
     uint8_t arp_mode, arp_rate, arp_octaves, arp_gate, arp_latch, repeat_rate, scale, root, chord;
-    uint8_t reserved[13];
+    uint8_t chain_first, chain_last, transpose;             /* sequence + 1, 0 none; semitones + 64, 0 none */
+    uint8_t reserved[10];
     uint8_t template_id[SEQ_TRACKS];
     struct sq_control map[SEQ_TRACKS][SQ_CONTROLS];
 };
@@ -106,7 +107,10 @@ static struct {
     uint8_t rec, counting, arp_on, repeat_on, chord_on, scale_on;
     int8_t octave;
     uint16_t pads_down;                     /* STEP mode: pads held */
-    uint8_t pads_edited, step_keyed, seq_first;
+    uint8_t pads_edited, step_keyed, seq_first, erase_fresh;
+    uint32_t edit_context, edit_at;
+    uint8_t audition[4], auditions;         /* controls heard at their lock value while stopped */
+    struct { uint8_t track, note, velocity, released; } early[4]; uint8_t earlies;    /* played just before the count-in ends */
     uint8_t last[4], last_count, last_velocity, keys_down;
     uint8_t performing;                     /* pad that loops the last steps */
     uint8_t sustain, bend_track, bend_active, mod_track, mod_active;
@@ -115,8 +119,11 @@ static struct {
     uint32_t hold_since, shift_since, pad_since, repeat_at, taps[4], leds, free_tick;
     int32_t count_ticks;
     /* saving */
-    uint32_t touched, saved_revision, saved_check, dirty_since;
-    uint8_t store_ok, store_held /* the editor is reading or writing */, save_wanted, save_slot, saving, dirty;
+    uint32_t touched, dirty_since, retry_at, confirm_at;
+    uint32_t work_revision, work_check;     /* what the work slot holds */
+    uint32_t kept_revision, kept_check;     /* what the project slot holds */
+    uint32_t run_revision, run_check;       /* what the running save writes */
+    uint8_t store_ok, store_held /* the editor is reading or writing */, want_slot, open_slot, confirm_slot, save_slot, saving, dirty;
     /* big message: last control touched, or a notice */
     char toast_name[14], toast_value[14]; uint32_t toast_until; int16_t toast_bar;
     /* Lateness = send time - due time, in 24 MHz ticks (DIAG). */
@@ -176,14 +183,23 @@ static void sq_engine_control(unsigned track, unsigned slot, int value)
     sq_slot_send(track, slot, (unsigned)value);
 }
 static const struct seq_out sq_out = {sq_emit, sq_engine_control};
+/* What the engine will add to a stored note of this track. */
+static int sq_shift(unsigned track)
+{ return seq_track(track)->flags & (SEQ_FLAG_NO_TRANSPOSE | SEQ_FLAG_DRUM) ? 0 : seq_transposition(); }
+enum { SQ_EARLY_TICKS = 12 };
 /* Notes made by the keys and pads (after scale, chord, arp, repeat). */
 static void sq_play_out(unsigned track, unsigned note, unsigned velocity)
 {
+    if (sq.counting && sq.rec && velocity && sq.count_ticks <= SQ_EARLY_TICKS && sq.earlies < 4) {
+        sq.early[sq.earlies].track = (uint8_t)track; sq.early[sq.earlies].note = (uint8_t)note;
+        sq.early[sq.earlies].velocity = (uint8_t)velocity; sq.early[sq.earlies++].released = 0;
+    } else if (sq.counting && !velocity)
+        for (unsigned i = 0; i < sq.earlies; ++i) if (sq.early[i].track == track && sq.early[i].note == note) sq.early[i].released = 1;
     /* The keys sound as played. The engine transposes on playback, so the
      * recorded note is the one that will come out as this one. */
     static int8_t shift[128];
     sq_send(track, velocity ? 0x90 : 0x80, note, velocity);
-    if (velocity) shift[note] = seq_track(track)->flags & (SEQ_FLAG_NO_TRANSPOSE | SEQ_FLAG_DRUM) ? 0 : (int8_t)seq_transposition();
+    if (velocity) shift[note] = (int8_t)sq_shift(track);
     int stored = (int)note - shift[note];
     if (stored < 0 || stored > 127) return;
     if (!velocity) seq_record_off(track, (unsigned)stored);     /* ignored unless it was recorded */
@@ -217,14 +233,21 @@ static void sq_late_reset(void)
 }
 static int sq_playing(void) { return seq_running() || sq.counting; }
 static void sq_toast(const char *name, const char *value, int bar);
+/* Playback starts while a save runs: drop it (the previous version in Flash
+ * stays valid) and do it again after the stop. */
+static void sq_save_interrupt(void)
+{
+    if (!sq.saving) return;
+    store_save_cancel(); sq.saving = 0;
+    if (sq.save_slot != STORE_SLOTS - 1 && sq.want_slot == SQ_NONE) sq.want_slot = sq.save_slot;
+}
 static void sq_play(void)
 {
     if (sq_playing()) return;
     if (pr.clock_in) { sq.follow = 1; sq_toast("WAITING", "FOR CLOCK", -1); return; }  /* starts on the next pulse */
-    if (sq.saving) {                        /* the previous version stays valid; a save that was asked for is redone */
-        store_save_cancel(); sq.saving = 0; sq.saved_revision = ~seq_revision();
-        if (sq.save_slot != SQ_WORK_SLOT) sq.save_wanted = 1;
-    }
+    sq_save_interrupt();
+    if (sq.rec) seq_undo_begin();           /* one take = one undo */
+    sq.earlies = 0;
     sq_late_reset();
     if (sq.rec && pr.count_in) { sq.counting = 1; sq.count_ticks = pr.count_in * SEQ_BAR_TICKS; }
     else { seq_start(); play_transport(1); }    /* 0xFA; the first tick carries 0xF8 and step 0 */
@@ -254,30 +277,45 @@ static void sq_click(uint32_t tick)
  * The MIDI routing task only stores the arrival time. The control task keeps
  * the same tick clock running as with the internal tempo and steers its
  * period and phase, so the jitter of USB or Bluetooth is not passed on. */
-static struct { uint32_t at[16]; uint8_t status[16]; volatile uint32_t in, out; } sq_pulse;
+enum { PULSES = 32, PULSE_WINDOW = 24 };
+static struct { uint32_t at[PULSES]; uint8_t status[PULSES]; volatile uint32_t in, out; } sq_pulse;
 void seqadv_clock_in(unsigned source, unsigned status)
 {
-    if (!sq.active || !pr.clock_in || source != pr.clock_in || sq_pulse.in - sq_pulse.out >= 16U) return;
-    sq_pulse.at[sq_pulse.in & 15U] = sq_ticks(); sq_pulse.status[sq_pulse.in & 15U] = (uint8_t)status;
-    ++sq_pulse.in;
+    uint32_t in = sq_pulse.in;
+    if (!sq.active || !pr.clock_in || source != pr.clock_in || in - sq_pulse.out >= PULSES) return;
+    sq_pulse.at[in % PULSES] = sq_ticks(); sq_pulse.status[in % PULSES] = (uint8_t)status;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    sq_pulse.in = in + 1U;
     fm1_control_request();
 }
 static void sq_stop(void);
 static void sq_follow(void)
 {
-    static uint32_t last, average, count;
+    /* Tempo: mean over the last beat of pulses, so that jitter and bunched
+     * packets average out. A real tempo change shows in the last third of
+     * the window; then only that part counts. Phase: small steps. */
+    static uint32_t seen[PULSE_WINDOW + 1], count, last;
+    static unsigned have;
     while (sq_pulse.out != sq_pulse.in) {
-        uint32_t at = sq_pulse.at[sq_pulse.out & 15U], status = sq_pulse.status[sq_pulse.out & 15U];
+        uint32_t at = sq_pulse.at[sq_pulse.out % PULSES], status = sq_pulse.status[sq_pulse.out % PULSES];
         ++sq_pulse.out;
         if (status == 0xfa || status == 0xfb) { sq_stop(); sq.follow = 1; continue; }
         if (status == 0xfc) { sq_stop(); sq.follow = 0; continue; }
-        uint32_t interval = at - last;
+        if (have && at - last > 12000000U) have = 0;            /* a new clock */
         last = at;
-        if (interval < 200000U || interval > 5000000U) { if (!average) average = 500000U; }  /* 300 .. 12 BPM */
-        else if (!average || interval > average + average / 4U || interval < average - average / 4U) average = interval;
-        else average = average + (uint32_t)((int32_t)(interval - average) / 8);
-        uint32_t period = average / 4U, bpm = (60000000U + average / 2U) / average;
+        if (have == PULSE_WINDOW + 1) { memmove(seen, seen + 1, PULSE_WINDOW * sizeof seen[0]); --have; }
+        seen[have++] = at;
+        uint32_t pulse = have > 1 ? (at - seen[0]) / (have - 1U) : 500000U;
+        if (have > 16) {
+            uint32_t recent = (at - seen[have - 9U]) / 8U, difference = recent > pulse ? recent - pulse : pulse - recent;
+            if (difference > pulse / 12U) { memmove(seen, seen + have - 9U, 9U * sizeof seen[0]); have = 9; pulse = recent; }
+        }
+        if (pulse < 200000U) pulse = 200000U;                   /* 300 BPM */
+        if (pulse > 2000000U) pulse = 2000000U;                 /* 30 BPM */
+        uint32_t period = pulse / 4U, bpm = (60000000U + pulse / 2U) / pulse;
         if (sq.follow == 1) {               /* this pulse is tick 0 */
+            sq_save_interrupt();
+            if (sq.rec) seq_undo_begin();
             sq.follow = 2; count = 0;
             sq_late_reset(); seq_start(); play_transport(1);
             uint32_t state = sq_lock();
@@ -288,8 +326,9 @@ static void sq_follow(void)
             ++count;
             uint32_t state = sq_lock();
             int32_t error = (int32_t)(at - (seqadv_clock.next + (count * 4U - seqadv_clock.produced) * period));
-            int32_t step = error / (pr.clock_in == FM1_MIDI_BLE ? 16 : 4), most = (int32_t)period / 2;
-            seqadv_clock.next += (uint32_t)(step > most ? most : step < -most ? -most : step);
+            int32_t far = (int32_t)(pulse * 6U), step = error / (pr.clock_in == FM1_MIDI_BLE ? 12 : 6), most = (int32_t)period / 2;
+            if (error > far || error < -far) step = error > 0 ? most * 2 : -most;       /* lost pulses: catch up without a jump */
+            seqadv_clock.next += (uint32_t)(step > most * 2 ? most * 2 : step < -most ? -most : step);
             seqadv_clock.period = period; seqadv_clock.rem = seqadv_clock.acc = 0; seqadv_clock.bpm = bpm;
             sq_unlock(state);
         } else seqadv_clock.bpm = bpm;
@@ -311,7 +350,16 @@ static void sq_service(void)
         uint32_t late = sq_ticks() - seqadv_clock.due[tick & 7U];
         if (sq.counting) {
             uint32_t passed = pr.count_in * SEQ_BAR_TICKS - (uint32_t)sq.count_ticks;
-            if (!sq.count_ticks) { sq.counting = 0; seq_start(); play_transport(1); }
+            if (!sq.count_ticks) {
+                sq.counting = 0; seq_start(); play_transport(1);
+                for (unsigned i = 0; i < sq.earlies; ++i) {     /* a little early is on the one */
+                    int note = sq.early[i].note - sq_shift(sq.early[i].track);
+                    if (note < 0 || note > 127) continue;
+                    (void)seq_record_on(sq.early[i].track, (unsigned)note, sq.early[i].velocity);
+                    if (sq.early[i].released) seq_record_off(sq.early[i].track, (unsigned)note);
+                }
+                sq.earlies = 0;
+            }
             else { sq_click(passed); --sq.count_ticks; }
         }
         if (seq_running()) {
@@ -360,6 +408,10 @@ static char *sq_note_name(char *out, unsigned note)
 }
 static char *sq_drum_name(char *out, unsigned note)
 {
+    const struct seq_track *t = seq_track(sq.track);
+    /* P-6: notes 48..95 are its samples A1..H6. */
+    if (!memcmp(t->name, "P-6", 3) && note >= 48 && note < 96) { *out++ = (char)('A' + (note - 48U) / 6U); return sq_number(out, (note - 48U) % 6U + 1L, 1); }
+    if (t->pad_base >= 48) return sq_number(out, note, 1);
     /* GM names of the T-8's sounds; other notes as numbers. */
     static const struct { uint8_t note; char name[3]; } drums[] = {
         {35, "BD"}, {36, "BD"}, {38, "SD"}, {40, "SD"}, {39, "CP"}, {48, "CP"}, {50, "CP"},
@@ -417,53 +469,90 @@ static int sq_stream_write(const uint8_t *data, unsigned bytes)
     }
     return bytes ? seq_load_write(data, bytes) : 0;
 }
-static uint32_t sq_project_check(void) { return signature(5381U, &pr, sizeof pr); }
+/* Live state that a project keeps goes into its block first. */
+static uint32_t sq_project_check(void)
+{
+    unsigned first = 0, last = 0;
+    unsigned chained = !seq_free() && seq_chained(0, &first, &last);
+    pr.chain_first = (uint8_t)(chained ? first + 1U : 0); pr.chain_last = (uint8_t)(chained ? last + 1U : 0);
+    pr.transpose = (uint8_t)(seq_transposition() ? seq_transposition() + 64 : 0);
+    return signature(5381U, &pr, sizeof pr);
+}
 static const struct store_flash sq_flash = {
     /* The SDK's size_t is 32 bit on the device and in the simulator. */
     (int (*)(uint32_t, void *, uint32_t))fm1_flash_read,
     (int (*)(uint32_t, const void *, uint32_t))fm1_flash_write, fm1_flash_erase };
 _Static_assert(sizeof(size_t) == sizeof(uint32_t), "flash callbacks");
+static void sq_all_off(void);
+static int sq_load(unsigned slot);
 static void sq_save(unsigned slot)
 {
     if (!sq.store_ok) { sq_toast("SAVE", sq.store_held ? "EDITOR BUSY" : "NO STORAGE", -1); return; }
-    sq.save_wanted = 1; sq.save_slot = (uint8_t)slot;
-    if (sq_playing()) sq_toast("SAVE", "AFTER STOP", -1);
+    sq.want_slot = (uint8_t)slot;
+    if (sq_playing() || sq.follow) sq_toast("SAVE", "AFTER STOP", -1);
+    else play_release_all();                /* a latched arp would keep the clock, and Flash, waiting */
 }
-/* Every frame: autosave of the work, and one slice of a running save. */
+/* Open a project. What is not in a project yet needs a second press. */
+static void sq_open(unsigned slot)
+{
+    uint32_t now = fm1_millis();
+    unsigned kept = seq_revision() == sq.kept_revision && sq_project_check() == sq.kept_check;
+    if (!kept && sq.want_slot == SQ_NONE && seq_free_events() != SEQ_EVENTS && (sq.confirm_slot != slot || now - sq.confirm_at > 4000U)) {
+        sq.confirm_slot = (uint8_t)slot; sq.confirm_at = now;
+        sq_toast("NOT SAVED!", "PRESS AGAIN", -1);
+        return;
+    }
+    sq.confirm_slot = SQ_NONE;
+    sq_stop(); play_release_all();
+    sq.open_slot = (uint8_t)slot;           /* sq_save_poll: after a save that is still waiting */
+}
+/* Every frame: autosave of the work, one slice of a running save, opening. */
 static void sq_save_poll(uint32_t now)
 {
     static uint32_t looked;
-    if (!sq.store_ok || sq_playing() || seqadv_clock.running) { sq.dirty_since = now; return; }
-    /* Erasing a sector takes tens of milliseconds: an automatic save waits
-     * until the hands have been off the panel, a running one pauses. */
-    unsigned idle = !sq.keys_down && !sq.pads_down && now - sq.touched >= (sq.saving ? 400U : 1500U);
-    if (now - looked >= 500U) {             /* what is on the panel differs from what is stored? */
+    if (!sq.store_ok || sq_playing() || sq.follow || seqadv_clock.running) { sq.dirty_since = now; return; }
+    /* Erasing a sector takes tens of milliseconds: saving waits until the
+     * hands have been off the panel for a moment. */
+    unsigned held = sq.keys_down || sq.pads_down, idle = !held && now - sq.touched >= 1500U;
+    if (held || now - sq.touched < 300U) return;
+    if (now - looked >= 500U) {             /* what is on the panel differs from the work slot? */
         looked = now;
-        unsigned dirty = seq_revision() != sq.saved_revision || sq_project_check() != sq.saved_check;
+        unsigned dirty = seq_revision() != sq.work_revision || sq_project_check() != sq.work_check;
         if (dirty && !sq.dirty) sq.dirty_since = now;
         sq.dirty = (uint8_t)dirty;
     }
     if (sq.saving) {
-        if (!idle && sq.save_slot == SQ_WORK_SLOT) return;
         int r = store_save_step();
         if (r == 1) return;
         sq.saving = 0;
-        if (sq.save_slot != SQ_WORK_SLOT || r) sq_toast(r ? "SAVE" : "SAVED", r ? "FAILED" : store_name(sq.save_slot), -1);
-        if (r) sq.saved_revision = ~seq_revision();
+        if (sq.save_slot == SQ_WORK_SLOT) {
+            if (!r) { sq.work_revision = sq.run_revision; sq.work_check = sq.run_check; }
+        } else if (!r) {
+            sq.kept_revision = sq.run_revision; sq.kept_check = sq.run_check;
+            sq_toast("SAVED", store_name(sq.save_slot), -1);
+        } else if (seq_revision() != sq.run_revision) { if (sq.want_slot == SQ_NONE) sq.want_slot = sq.save_slot; }   /* edited meanwhile: again */
+        else sq_toast("SAVE", "FAILED", -1);
         return;
     }
-    unsigned automatic = sq.dirty && idle && now - sq.dirty_since >= SQ_AUTOSAVE_MS;
-    if (!sq.save_wanted && !automatic) return;
-    unsigned slot = sq.save_wanted ? sq.save_slot : SQ_WORK_SLOT;
+    unsigned wanted = sq.want_slot != SQ_NONE;
+    if (!wanted && sq.open_slot != SQ_NONE) {
+        unsigned slot = sq.open_slot;
+        sq.open_slot = SQ_NONE;
+        int r = sq_load(slot);
+        sq_toast(r ? "DAMAGED" : "OPENED", store_name(slot), -1);
+        return;
+    }
+    if (!wanted && !(sq.dirty && idle && now - sq.dirty_since >= SQ_AUTOSAVE_MS && (int32_t)(now - sq.retry_at) >= 0)) return;
+    unsigned slot = wanted ? sq.want_slot : SQ_WORK_SLOT;
     char name[STORE_NAME + 1], *p = sq_put(name, "PROJECT ");
     if (slot == SQ_WORK_SLOT) sq_put(name, "WORK"); else sq_number(p, slot + 1L, 2);
-    sq.saved_revision = seq_revision(); sq.saved_check = sq_project_check();
+    sq.want_slot = SQ_NONE;
+    sq.run_check = sq_project_check(); sq.run_revision = seq_revision();
     sq_stream_at = 0; seq_save_begin();
     struct store_stream stream = {(uint32_t)sizeof pr + seq_save_size(), sq_stream_read};
     int r = store_save_begin(slot, name, &stream);
-    if (r) { sq_toast("SAVE", r == -2 ? "STORAGE FULL" : "FAILED", -1); sq.dirty_since = now + 60000U; }
+    if (r) { sq_toast("SAVE", r == -2 ? "STORAGE FULL" : "FAILED", -1); sq.retry_at = now + 60000U; }
     else { sq.saving = 1; sq.save_slot = (uint8_t)slot; }
-    sq.save_wanted = 0;
 }
 
 static void sq_apply_sense(void)
@@ -541,25 +630,42 @@ static void sq_all_off(void)
 {
     play_release_all();
     if (sq.bend_active) { sq_bend(sq.bend_track, 64); sq.bend_active = 0; }
+    if (sq.mod_active) { sq_slot_send(sq.mod_track, SQ_SLOT_MOD, 0); sq.mod_active = 0; }
     if (sq.sustain) { sq_send((unsigned)sq.sustain - 1U, 0xb0, 64, 0); sq.sustain = 0; }
 }
 static void sq_track_reset(void)
 {
     sq.pads_down = 0; sq.page = 0; sq.step = 0; sq.lane = 0; sq.fader_live = 0; sq.song = 0;
 }
+/* store_load checks every sector before it hands out the first byte; only
+ * then is the current work given up. */
+static int sq_load_sink(const uint8_t *data, unsigned bytes)
+{
+    if (!sq_load_at) { sq_stop(); sq_all_off(); seqadv_clock.running = 0; seq_load_begin(); }
+    return sq_stream_write(data, bytes);
+}
 static int sq_load(unsigned slot)
 {
-    sq_stop(); sq_all_off();
-    seqadv_clock.running = 0;
     if (sq.saving) { store_save_cancel(); sq.saving = 0; }
-    sq_load_at = 0; seq_load_begin();
-    int r = store_load(slot, sq_stream_write);
+    sq_load_at = 0;
+    int r = store_load(slot, sq_load_sink);
+    if (r && !sq_load_at) return r;         /* empty or damaged: nothing was touched */
     int ended = seq_load_end();
     if (!r && (ended || sq_load_at != sizeof pr || !sq_project_valid())) r = -3;
-    if (r) { seq_init(); sq_project_defaults(); }
+    if (r) {
+        if (slot != SQ_WORK_SLOT && store_used(SQ_WORK_SLOT) && !sq_load(SQ_WORK_SLOT)) return r;    /* back to the work */
+        seq_init(); sq_project_defaults();
+    }
     sq_tempo(pr.bpm_low | pr.bpm_high << 8);
     sq_apply(); sq_apply_sense(); sq_track_reset();
-    sq.saved_revision = seq_revision(); sq.saved_check = sq_project_check(); sq.dirty = 0;
+    if (pr.chain_first && pr.chain_first <= SEQ_SEQUENCES && pr.chain_last && pr.chain_last <= SEQ_SEQUENCES && !seq_free())
+        seq_chain(0, pr.chain_first - 1U, pr.chain_last - 1U);
+    if (pr.transpose) seq_transpose(sq_clamp(pr.transpose - 64, -36, 36));
+    if (slot != SQ_WORK_SLOT) pr.slot = (uint8_t)slot;
+    uint32_t check = sq_project_check(), revision = seq_revision();
+    sq.dirty = 0;
+    if (slot == SQ_WORK_SLOT) { sq.work_revision = revision; sq.work_check = check; sq.kept_revision = ~revision; }
+    else { sq.kept_revision = revision; sq.kept_check = check; sq.work_revision = ~revision; }
     return r;
 }
 /* Once at start-up, from groove_screen_init. */
@@ -572,8 +678,10 @@ static void sq_boot(void)
     sq.hold = SQ_NONE; sq.repeat_key = SQ_NONE; sq.performing = SQ_NONE; sq.leds = ~0U; sq.window_start = fm1_millis();
     sq.last[0] = 60; sq.last_count = 1; sq.last_velocity = 100;
     sq.store_ok = fm1_flash_size() >= STORE_BYTES && store_open(&sq_flash) == 0;
-    if (sq.store_ok && store_used(SQ_WORK_SLOT)) (void)sq_load(SQ_WORK_SLOT);
-    else { sq_apply(); sq_apply_sense(); sq.saved_revision = seq_revision(); sq.saved_check = sq_project_check(); }
+    sq.want_slot = sq.open_slot = sq.confirm_slot = SQ_NONE;
+    sq_apply(); sq_apply_sense();
+    sq.work_revision = seq_revision(); sq.work_check = sq_project_check(); sq.kept_revision = ~sq.work_revision;
+    if (sq.store_ok && store_used(SQ_WORK_SLOT) && sq_load(SQ_WORK_SLOT)) sq_toast("LAST WORK", "DAMAGED", -1);
     sq.active = 1;
 }
 /* The scanner lost events: releases may be among them. */
@@ -585,7 +693,23 @@ void seqadv_panic(void)
 }
 
 /* ---- Actions ---- */
-static void sq_undo_mark(unsigned track) { if (!(sq.rec && seq_running())) (void)seq_undo_mark(track, seq_current(track < SEQ_TRACKS ? track : sq.track)); }
+/* What follows is one undo entry. The engine keeps the old content of a
+ * pattern at its first real change. During a take everything belongs to it. */
+static void sq_gesture(void) { if (!(sq.rec && seq_running())) seq_undo_begin(); }
+static void sq_audition_end(void)           /* controls heard at a lock value go back */
+{
+    for (unsigned i = 0; i < sq.auditions; ++i) sq_engine_control(sq.track, sq.audition[i], -1);
+    sq.auditions = 0;
+}
+static void sq_pads_release(void) { sq_audition_end(); sq.pads_down = 0; sq.pads_edited = 0; sq.step_keyed = 0; }
+/* The page and the step always lie inside the sequence shown. */
+static void sq_view_clamp(void)
+{
+    unsigned length = seq_pattern(sq.track, sq_seq())->length;
+    if (sq.page * 16U >= length) { sq_pads_release(); sq.page = (uint8_t)((length - 1U) / 16U); }
+    if (sq.step >= length) sq.step = (uint8_t)(length - 1U);
+    if (sq.pads_down && length - sq.page * 16U < 16U && sq.pads_down >> (length - sq.page * 16U)) sq_pads_release();
+}
 static void sq_undo(void)
 {
     if (sq.rec && seq_running()) { sq.rec = 0; }    /* ends the take first, so the undo is that take */
@@ -595,24 +719,25 @@ static void sq_select(unsigned track)
 {
     if (track >= SEQ_TRACKS || track == sq.track) return;
     if (sq.sustain) { sq_send((unsigned)sq.sustain - 1U, 0xb0, 64, 0); sq.sustain = 0; }
-    seq_erase(sq.track, -1, 0);
+    seq_erase(sq.track, -1, 0); sq_pads_release();
     sq.track = (uint8_t)track; sq.bank = (uint8_t)(track / 8U);
-    sq.pads_down = 0; sq.fader_live = 0; sq.lane = 0;
-    if (sq.page * 16U >= seq_pattern(track, sq_seq())->length) { sq.page = 0; sq.step = 0; }
+    sq.fader_live = 0; sq.lane = 0;
+    sq_view_clamp();
 }
 static void sq_mute_toggle(unsigned track) { seq_mute(track, seq_mute_pending(track) ? seq_muted(track) : !seq_muted(track)); }
 static void sq_page(int page)
 {
     int last = (seq_pattern(sq.track, sq_seq())->length - 1) / 16;
+    sq_pads_release();
     sq.page = (uint8_t)sq_clamp(page, 0, last);
-    sq.step = (uint8_t)(sq.page * 16U + sq.step % 16U); sq.pads_down = 0;
+    sq.step = (uint8_t)(sq.page * 16U + sq.step % 16U); sq_view_clamp();
     char s[14], *p = sq_number(s, sq.page + 1L, 1); p = sq_put(p, " OF "); sq_number(p, last + 1L, 1);
     sq_toast("PAGE", s, -1);
 }
 static void sq_record(void)
 {
     sq.rec = !sq.rec;
-    if (sq.rec) (void)seq_undo_mark(SEQ_TRACKS, sq_seq());  /* one take = one undo */
+    if (sq.rec) seq_undo_begin();           /* one take = one undo */
     else if (sq.counting) sq_stop();
 }
 static void sq_panic_all(void)
@@ -623,7 +748,7 @@ static void sq_panic_all(void)
         unsigned bit = 1U << seq_track(t)->channel;
         if (done & bit) continue;
         done |= (uint16_t)bit;
-        sq_send(t, 0xb0, 64, 0); sq_send(t, 0xb0, 123, 0); sq_bend(t, 64);
+        sq_send(t, 0xb0, 64, 0); sq_send(t, 0xb0, 1, 0); sq_send(t, 0xb0, 123, 0); sq_bend(t, 64);
     }
     sq_toast("PANIC", "ALL OFF", -1);
 }
@@ -686,9 +811,9 @@ static void sq_menu_change(int delta)
         if (next != ports && !(next & bit) && seq_running()) { const uint8_t stop = 0xfc; sq_emit(bit, &stop, 1); }
         seq_set_clock_ports(next);
         break; }
-    case M_INSTRUMENT: sq_template(t, (unsigned)STEP(pr.template_id[t], 0, SQ_TEMPLATES - 1)); sq.fader_live = 0; break;
-    case M_TYPE: play_release_all(); seq_set_drum(t, delta > 0); sq_apply(); break;
-    case M_PORTS: seq_set_ports(t, (unsigned)STEP(seq_track(t)->ports, 0, SEQ_PORTS_ALL)); break;
+    case M_INSTRUMENT: sq_all_off(); sq_template(t, (unsigned)STEP(pr.template_id[t], 0, SQ_TEMPLATES - 1)); sq.fader_live = 0; break;
+    case M_TYPE: sq_all_off(); seq_set_drum(t, delta > 0); sq_apply(); break;
+    case M_PORTS: sq_all_off(); seq_set_ports(t, (unsigned)STEP(seq_track(t)->ports, 0, SEQ_PORTS_ALL)); break;
     case M_FOLLOW: seq_set_transposed(t, delta > 0); break;
     case M_PAD_BASE: seq_set_pad_base(t, (unsigned)STEP(seq_track(t)->pad_base, 0, 112)); break;
     case M_COLOUR: seq_set_colour(t, (seq_track(t)->colour + 16U + (delta > 0 ? 1U : 15U)) & 15U); break;
@@ -708,21 +833,39 @@ static unsigned sq_pad_note(unsigned pad)
     int note = SQ_KEY_BASE + 12 * sq.octave + (int)sq_pad_sound(pad);
     return (unsigned)sq_clamp(note, 0, 127);
 }
-static void sq_erase_note(int note)
+/* Keys on a drum track start at its first sound: the T-8's bass drum is the lowest key. */
+static int sq_key_note(unsigned key)
+{
+    unsigned t = sq_key_track();
+    return seq_track(t)->flags & SEQ_FLAG_DRUM ? seq_track(t)->pad_base + (int)key : SQ_KEY_BASE + 12 * sq.octave + (int)key;
+}
+static void sq_erase_begin(void)            /* everything touched while FX is held is one undo */
 {
     sq.hold_used = 1;
+    if (sq.erase_fresh) { sq_gesture(); sq.erase_fresh = 0; }
+}
+static void sq_erase_note(int note)
+{
+    sq_erase_begin();
     if (seq_running()) { seq_erase(sq.track, note, 1); return; }
-    sq_undo_mark(sq.track);
     if (note < 0) seq_pattern_clear(sq.track, sq_seq()); else seq_lane_clear(sq.track, sq_seq(), (unsigned)note);
 }
 /* Steps being edited: the held pads, else the one touched last. */
 static unsigned sq_edit_first(void)
 { for (unsigned i = 0; i < 16; ++i) if (sq.pads_down & (1U << i)) return sq.page * 16U + i; return sq.step; }
 static void sq_edit_begin(void)
-{ if (!sq.pads_edited) { sq_undo_mark(sq.track); sq.pads_edited = 1; } }
-/* A note goes into the step(s) being edited. */
-static void sq_step_note_in(unsigned note, unsigned velocity)
 {
+    /* Held pads: one gesture until they are released. Without: until another
+     * step, track or sequence, or a second without a change. */
+    uint32_t now = fm1_millis(), context = sq.track | sq_seq() << 4 | (uint32_t)sq.step << 8;
+    if (sq.pads_down ? !sq.pads_edited : context != sq.edit_context || now - sq.edit_at > 1000U) sq_gesture();
+    sq.pads_edited = sq.pads_down != 0; sq.edit_context = context; sq.edit_at = now;
+}
+/* A note goes into the step(s) being edited. */
+static void sq_step_note_in(int note, unsigned velocity)
+{
+    note -= sq_shift(sq.track);             /* it will sound as heard now */
+    if (note < 0 || note > 127) return;
     sq_edit_begin();
     unsigned t = sq.track, s = sq_seq();
     for (unsigned i = 0; i < 16; ++i) {
@@ -733,7 +876,7 @@ static void sq_step_note_in(unsigned note, unsigned velocity)
                 next = seq_step_next(id);
                 if (seq_event(id)->note < 128) seq_remove(t, s, id);
             }
-        if (seq_note_add(t, s, step, note, velocity, pr.gate) == SEQ_NIL) sq_toast("STEP", "FULL", -1);
+        if (seq_note_add(t, s, step, (unsigned)note, velocity, seq_gate_ticks(pr.gate)) == SEQ_NIL) sq_toast("STEP", "FULL", -1);
     }
     sq.step_keyed = 1;
 }
@@ -745,7 +888,7 @@ static void sq_key(unsigned id, unsigned velocity)
     if (!velocity) {
         if (sq.repeat_key == id) sq.repeat_key = SQ_NONE;
         if (sq.keys_down) --sq.keys_down;
-        if (seq_running()) seq_erase(sq.track, -1, 0);
+        if (sq.hold == B_FX && seq_running()) seq_erase(sq.track, sq_key_note(id), 0);
         play_event(PLAY_KEYS, id, sq_key_track(), 0, 0);
         if (!sq.keys_down && sq.step_keyed && !sq.pads_down && sq_step_recording()) {
             /* Step recording: the chord is in, go to the next step. */
@@ -756,7 +899,7 @@ static void sq_key(unsigned id, unsigned velocity)
         return;
     }
     ++sq.keys_down;
-    int note = SQ_KEY_BASE + 12 * sq.octave + (int)id;
+    int note = sq_key_note(id);
     if (note < 0 || note > 127) return;
     if (sq.shift || layer == B_ARP || (sq.hold == B_REPEAT && id >= KEY_RATE && id < KEY_RATE + 8U)) {
         uint32_t now = fm1_millis();
@@ -793,23 +936,24 @@ static void sq_key(unsigned id, unsigned velocity)
         return;
     }
     if (layer == B_PARA) {
-        if (id < 16) { play_release_all(); seq_set_channel(sq.track, id); sq_toast_number("CHANNEL", (int)id + 1, -1); }
+        if (id < 16) { sq_all_off(); seq_set_channel(sq.track, id); sq_toast_number("CHANNEL", (int)id + 1, -1); }
         return;
     }
     if (layer == B_FX) { sq_erase_note(note); return; }
     velocity = sq_curve(velocity, pr.key_curve, pr.key_fixed);
     if (sq.keys_down == 1) sq.last_count = 0;
     uint8_t chord[PLAY_CHORD];
-    unsigned n = play_chord_notes(play_snap((unsigned)note), chord);
+    unsigned track = sq_key_track(), n = 1;
+    chord[0] = (uint8_t)note;               /* drums: always the key itself */
+    if (!(seq_track(track)->flags & SEQ_FLAG_DRUM)) n = play_chord_notes(play_snap((unsigned)note), chord);
     for (unsigned i = 0; i < n; ++i) {
         unsigned known = 0;
         for (unsigned k = 0; k < sq.last_count; ++k) known |= sq.last[k] == chord[i];
         if (!known && sq.last_count < 4) sq.last[sq.last_count++] = chord[i];
-        if (sq.pads == PADS_STEP && (sq.pads_down || sq_step_recording()))
+        if (track == sq.track && sq.pads == PADS_STEP && (sq.pads_down || sq_step_recording()))
             sq_step_note_in(chord[i], velocity);
     }
     sq.last_velocity = (uint8_t)velocity;
-    unsigned track = sq_key_track();
     if (track == sq.track && sq_is_drum()) {
         int lane = note - seq_track(track)->pad_base;
         if (lane >= 0 && lane < 16) sq.lane = (uint8_t)lane;
@@ -821,13 +965,18 @@ static void sq_key(unsigned id, unsigned velocity)
 static void sq_step_toggle(unsigned step)
 {
     unsigned t = sq.track, s = sq_seq();
-    sq_undo_mark(t);
+    int shift = sq_shift(t);
+    if (step >= seq_pattern(t, s)->length) return;
+    sq_gesture();
     if (sq_is_drum()) {
         unsigned note = sq_lane_note(sq.lane), id = seq_find(t, s, step, note);
         if (id != SEQ_NIL) seq_remove(t, s, id);
-        else (void)seq_note_add(t, s, step, note, sq.last_velocity, pr.gate);
+        else (void)seq_note_add(t, s, step, note, sq.last_velocity, seq_gate_ticks(pr.gate));
     } else if (seq_step_notes(t, s, step)) seq_step_clear(t, s, step);
-    else for (unsigned i = 0; i < sq.last_count; ++i) (void)seq_note_add(t, s, step, sq.last[i], sq.last_velocity, pr.gate);
+    else for (unsigned i = 0; i < sq.last_count; ++i) {
+        int note = sq.last[i] - shift;
+        if (note >= 0 && note < 128) (void)seq_note_add(t, s, step, (unsigned)note, sq.last_velocity, seq_gate_ticks(pr.gate));
+    }
     sq.step = (uint8_t)step;
 }
 enum { SQ_PAD_FILL = 15 };
@@ -841,11 +990,11 @@ static void sq_pad(unsigned id, unsigned velocity)
         play_event(PLAY_PADS, id, sq.track, 0, 0);
         if (sq.performing == id) { seq_beat_repeat(0); sq.performing = SQ_NONE; }
         if (id == SQ_PAD_FILL) seq_fill(0);
-        if (seq_running()) seq_erase(sq.track, -1, 0);
+        if (sq.hold == B_FX && seq_running()) seq_erase(sq.track, sq.pads == PADS_PLAY ? (int)sq_pad_note(id) : -1, 0);
         if (sq.pads_down & bit) {
             if (!sq.pads_edited && fm1_millis() - sq.pad_since < 350U) sq_step_toggle(sq.page * 16U + id);
             sq.pads_down &= (uint16_t)~bit;
-            if (!sq.pads_down) sq.pads_edited = 0;
+            if (!sq.pads_down) sq_pads_release();
             sq.step_keyed = 0;
         }
         if (sq.hold == B_SEQ && sq.seq_first == id) sq.seq_first = SQ_NONE;
@@ -867,8 +1016,8 @@ static void sq_pad(unsigned id, unsigned velocity)
         if (sq.shift) {
             unsigned from = sq_seq();
             if (id == from) return;
+            sq_gesture();
             int r = seq_free() ? seq_pattern_copy(sq.track, from, sq.track, id) : seq_sequence_copy(from, id);
-            sq_toast(r ? "MEMORY" : "COPIED TO", "", -1);
             sq_toast_number(r ? "NO ROOM" : "COPIED TO", (int)id + 1, -1);
         } else if (sq.seq_first != SQ_NONE && sq.seq_first != id) { seq_chain(sq.track, sq.seq_first, id); sq_toast("CHAIN", "ON", -1); }
         else { sq.seq_first = (uint8_t)id; seq_select(sq.track, id); }
@@ -885,12 +1034,12 @@ static void sq_pad(unsigned id, unsigned velocity)
     case B_GLOBE:
         if (id >= SQ_PROJECTS) return;
         if (sq.shift || !store_used(id)) { pr.slot = (uint8_t)id; sq_save(id); }
-        else { int r = sq_load(id); pr.slot = (uint8_t)id; sq_toast(r ? "DAMAGED" : "OPENED", store_name(id), -1); }
+        else sq_open(id);
         return;
     case B_FX:
         if (sq.pads == PADS_STEP) {
             unsigned step = sq.page * 16U + id;
-            if (step < seq_pattern(sq.track, sq_seq())->length) { sq_undo_mark(sq.track); seq_step_clear(sq.track, sq_seq(), step); }
+            if (step < seq_pattern(sq.track, sq_seq())->length) { sq_erase_begin(); seq_step_clear(sq.track, sq_seq(), step); }
         } else if (sq.pads == PADS_PLAY) sq_erase_note((int)sq_pad_note(id));
         else if (id < 8) { sq_select(sq.bank * 8U + id); sq_erase_note(-1); }
         return;
@@ -918,7 +1067,7 @@ static void sq_mode(unsigned pads)
 {
     if (sq.view == VIEW_MAIN && sq.pads == pads) sq.second ^= 1U;     /* again: the second view */
     else { sq.pads = (uint8_t)pads; sq.second = 0; }
-    sq.view = VIEW_MAIN; sq.pads_down = 0; sq.step_page = 0;
+    sq.view = VIEW_MAIN; sq_pads_release(); sq.step_page = 0;
 }
 static void sq_button_tap(unsigned id)
 {
@@ -943,7 +1092,7 @@ static void sq_button(unsigned id, int down)
         if (down) {
             if (id == B_GLOBE && sq.shift) { sq.view = sq.view == VIEW_DIAG ? VIEW_MAIN : VIEW_DIAG; return; }
             if (sq.hold != SQ_NONE) return;
-            sq.hold = (uint8_t)id; sq.hold_used = 0; sq.hold_since = fm1_millis(); sq.seq_first = SQ_NONE;
+            sq.hold = (uint8_t)id; sq.hold_used = 0; sq.hold_since = fm1_millis(); sq.seq_first = SQ_NONE; sq.erase_fresh = 1;
             if (id == B_REPEAT) { sq.repeat_was = sq.repeat_on; sq.repeat_on = 1; sq_apply(); }
         } else if (sq.hold == id) {
             unsigned tapped = !sq.hold_used && fm1_millis() - sq.hold_since < SQ_TAP_MS;
@@ -1004,8 +1153,7 @@ static void sq_global_knob(unsigned id, int delta)
     case 0: sq_tempo((int)seqadv_clock.bpm + delta); break;
     case 1: seq_set_swing((unsigned)sq_clamp((int)seq_swing() + delta, 0, SEQ_SWINGS - 1)); break;
     case 2: seq_set_length(t, s, (unsigned)sq_clamp(seq_pattern(t, s)->length + delta, 1, SEQ_STEPS));
-            if (sq.page * 16U >= seq_pattern(t, s)->length) sq.page = (uint8_t)((seq_pattern(t, s)->length - 1U) / 16U);
-            if (sq.step >= seq_pattern(t, s)->length) sq.step = (uint8_t)(seq_pattern(t, s)->length - 1U);
+            sq_view_clamp();
             break;
     case 3: (void)seq_set_rate(t, s, sq_next(sq_rates, 8, seq_pattern(t, s)->rate, delta)); break;
     case 4: pr.gate = (uint8_t)seq_gate_code((unsigned)sq_clamp((int)seq_gate_ticks(pr.gate) + 3 * delta, 3, 384)); break;
@@ -1020,7 +1168,8 @@ static void sq_step_knob(unsigned id, int delta)
 {
     unsigned t = sq.track, s = sq_seq();
     if (id == 0 && sq_is_drum()) { sq.lane = (uint8_t)sq_clamp(sq.lane + delta, 0, 15); return; }
-    sq_edit_begin();
+    unsigned reset = sq.hold == B_FX;       /* FX + knob: that property back to normal */
+    if (reset) { if (!id) return; sq_erase_begin(); delta = -1; } else sq_edit_begin();
     for (unsigned i = 0; i < 16; ++i) {
         unsigned step = sq.page * 16U + i;
         if (!(sq.pads_down & (1U << i)) && (sq.pads_down || step != sq.step)) continue;
@@ -1060,6 +1209,8 @@ static void sq_step_knob(unsigned id, int delta)
             else if (id == 4) cond = sq_clamp((ev->cond > 100 ? 100 : ev->cond) + 5 * delta, 5, 100);
             else if (id == 5) { cond = ev->cond < 100 ? 100 : ev->cond; cond = sq_clamp(cond + delta, SEQ_COND_ALWAYS, SEQ_COND_LAST); }
             else ratchet = sq_clamp((int)seq_event_ratchet(e) + delta, 1, 4);
+            if (reset) { velocity = id == 1 ? 100 : -1000; gate = id == 2 ? (int)seq_gate_ticks(pr.gate) : -1000; nudge = id == 3 ? 0 : -1000;
+                         cond = id == 4 || id == 5 ? SEQ_COND_ALWAYS : -1000; ratchet = id == 6 ? 1 : -1000; }
             seq_note_change(t, s, e, velocity, gate, nudge, ratchet, cond);
         }
     }
@@ -1071,13 +1222,18 @@ static void sq_control(unsigned slot, int value)
     char label[SQ_LABEL + 1];
     memcpy(label, m->label, SQ_LABEL); label[SQ_LABEL] = 0;
     value = sq_clamp(value, 0, 127);
-    if (sq.hold == B_FX) { sq.hold_used = 1; sq_undo_mark(sq.track); seq_lock_clear(sq.track, sq_seq(), slot); sq_toast(label, "ERASED", -1); return; }
+    if (sq.hold == B_FX) { sq_erase_begin(); seq_lock_clear(sq.track, sq_seq(), slot); sq_toast(label, "ERASED", -1); return; }
     if (m->cc == SQ_CC_NONE) { sq_toast("NOT MAPPED", "", -1); return; }
     if (sq.pads == PADS_STEP && sq.pads_down) {     /* hold step + control: lock */
         sq_edit_begin();
         for (unsigned i = 0; i < 16; ++i)
             if ((sq.pads_down & (1U << i)) && seq_lock_set(sq.track, sq_seq(), sq.page * 16U + i, slot, (unsigned)value, 0, 1) == SEQ_NIL) sq_toast("STEP", "FULL", -1);
-        if (!seq_running()) sq_slot_send(sq.track, slot, (unsigned)value);      /* hear it */
+        if (!seq_running()) {               /* hear it; back to normal when the pads are released */
+            unsigned known = 0;
+            for (unsigned i = 0; i < sq.auditions; ++i) known |= sq.audition[i] == slot;
+            if (!known && sq.auditions < sizeof sq.audition) { sq.audition[sq.auditions++] = (uint8_t)slot; known = 1; }
+            if (known) sq_slot_send(sq.track, slot, (unsigned)value);
+        }
         sq_toast_number(label, value, value);
         return;
     }
@@ -1172,7 +1328,7 @@ static void sq_wheel(unsigned id, int value)
     if (!change || (value != rest && change == 1 && i && last[i]) || (value != rest && change == -1 && i)) return;   /* mod wheel noise */
     last[i] = (uint8_t)value;
     unsigned slot = i ? SQ_SLOT_MOD : SQ_SLOT_PITCH;
-    if (sq.hold == B_FX) { sq.hold_used = 1; sq_undo_mark(sq.track); seq_lock_clear(sq.track, sq_seq(), slot); sq_toast(i ? "MOD WHEEL" : "PITCH", "ERASED", -1); return; }
+    if (sq.hold == B_FX) { sq_erase_begin(); seq_lock_clear(sq.track, sq_seq(), slot); sq_toast(i ? "MOD WHEEL" : "PITCH", "ERASED", -1); return; }
     unsigned track = sq.track;
     if (i) { if (value == rest || sq.mod_active) track = sq.mod_track; else { sq.mod_track = sq.track; } sq.mod_active = value != rest; }
     else { if (value == rest || sq.bend_active) track = sq.bend_track; else { sq.bend_track = sq.track; } sq.bend_active = value != rest; }
@@ -1223,5 +1379,6 @@ void seqadv_event(unsigned kind, unsigned id, int value)
         unsigned down = value >= 64, track = sq.sustain ? sq.sustain - 1U : sq_key_track();
         if (down != (sq.sustain != 0)) { sq_send(track, 0xb0, 64, down ? 127 : 0); sq.sustain = (uint8_t)(down ? track + 1U : 0); }
     }
+    sq_view_clamp();
     sq_clock_follow();
 }

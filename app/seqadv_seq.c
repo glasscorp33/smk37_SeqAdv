@@ -71,7 +71,7 @@ uint32_t seq_ops;
 
 #define NIL SEQ_NIL
 #define NOTHING (-1000)
-enum { RATE_DEFAULT = 24, LENGTH_DEFAULT = 16, MIN_REC_GATE = 12, REC_HELD = 16, REC_MOVES = 8 };
+enum { RATE_DEFAULT = 24, LENGTH_DEFAULT = 16, MIN_REC_GATE = 12, REC_HELD = 32, REC_MOVES = 8 };
 enum { FRESH = 0x80 };
 
 struct head { uint16_t prev, cur, nxt; uint8_t pos, st, sw, sw_next, first; };
@@ -89,7 +89,7 @@ struct held { uint8_t used, track, sq, step, note; uint32_t start; };
 struct move { uint8_t used, track, slot, value; uint16_t id; uint32_t written, moved; };
 
 static struct seq_event pool[SEQ_EVENTS];
-static struct seq_pattern pat[SEQ_SEQUENCES][SEQ_TRACKS], saved[SEQ_TRACKS];
+static struct seq_pattern pat[SEQ_SEQUENCES][SEQ_TRACKS];
 static struct seq_track tracks[SEQ_TRACKS];
 static struct player play[SEQ_TRACKS];
 static struct voice voice[SEQ_VOICES];
@@ -102,8 +102,14 @@ static struct move moves[REC_MOVES];
 static const struct seq_out *out;
 
 static uint16_t free_head, pool_top, free_count, dirty, loop_dirty, erase_all, fresh_tracks;
-static uint16_t undo_tracks;        /* bit mask of the stored patterns, 0 = nothing */
-static uint8_t undo_sq, running, free_mode, change_mode, quantise, swing, clock_ports, filling;
+/* Undo store: a list of header records taken from the pool, one per stored
+ * pattern. A header uses the event fields as: next = next header, note =
+ * pattern number, velocity/gate = first event, cond = 1 when the gesture
+ * changed length/rate, which are then in timing/step. */
+static uint16_t undo_first, undo_used, held_tracks;
+static uint8_t undo_map[SEQ_SEQUENCES * SEQ_TRACKS / 8];
+static uint8_t undo_pending, undo_dead;     /* a new gesture was announced; this one has no undo */
+static uint8_t running, free_mode, change_mode, quantise, swing, clock_ports, filling;
 static uint8_t song_count, song_pos, song_rep, song_on, song_looped, rec_grid, rec_strength, br_length;
 static int8_t song_jump, transpose;
 static uint32_t tick, br_anchor, revision, rng = 0x2545f491U;
@@ -136,24 +142,35 @@ SEQ_SMALL unsigned seq_gate_code(unsigned ticks)
 /* ---- Pool and lists ---- */
 static SEQ_SMALL void release_event(unsigned id)
 {
+    for (unsigned i = 0; i < REC_MOVES; ++i) if (moves[i].id == id) moves[i].id = NIL;
     memset(&pool[id], 0, sizeof pool[id]);
     pool[id].next = free_head; free_head = (uint16_t)id; ++free_count;
 }
+static SEQ_SMALL void free_chain(unsigned id)
+{
+    for (unsigned next; id != NIL; id = next) { OP(); next = pool[id].next; release_event(id); }
+}
 static SEQ_SMALL void free_list(struct seq_pattern *p)
 {
-    for (unsigned id = p->head, next; id != NIL; id = next) { OP(); next = pool[id].next; release_event(id); }
+    free_chain(p->head);
     p->head = NIL; p->count = 0;
 }
+static unsigned header_list(unsigned h) { return pool[h].velocity | ((unsigned)pool[h].gate << 8); }
+static void set_header_list(unsigned h, unsigned id) { pool[h].velocity = (uint8_t)id; pool[h].gate = (uint8_t)(id >> 8); }
 static SEQ_SMALL void drop_undo(void)
 {
-    for (unsigned t = 0; t < SEQ_TRACKS; ++t)
-        if (undo_tracks & (1U << t)) free_list(&saved[t]);
-    undo_tracks = 0;
+    for (unsigned h = undo_first, next; h != NIL; h = next) {
+        next = pool[h].next;
+        free_chain(header_list(h));
+        release_event(h);
+    }
+    undo_first = NIL; undo_used = 0; undo_dead = 1;
+    memset(undo_map, 0, sizeof undo_map);
 }
 /* Make room for n more events, at the cost of the undo copy. */
 static SEQ_SMALL int reserve(unsigned n)
 {
-    if (free_count < n && undo_tracks) drop_undo();
+    if (free_count < n && undo_used) drop_undo();
     return free_count >= n;
 }
 static SEQ_SMALL unsigned alloc_event(void)
@@ -190,6 +207,52 @@ static SEQ_SMALL void touch(unsigned tr, unsigned sq)
 {
     ++revision;
     if (play[tr].cur == sq) dirty |= (uint16_t)(1U << tr);
+}
+
+/* Copy a list, adding `shift` to the steps, after *tail. The caller has reserved the events. */
+static SEQ_SMALL void append_copy(struct seq_pattern *to, unsigned *tail, unsigned from, unsigned count, unsigned shift)
+{
+    for (; count--; from = pool[from].next) {
+        unsigned id = alloc_event();
+        OP();
+        pool[id] = pool[from];
+        pool[id].step = (uint8_t)((pool[from].step & 127U) + shift);
+        link_after(to, *tail, id);
+        *tail = id;
+    }
+}
+static SEQ_SMALL void copy_pattern(struct seq_pattern *to, const struct seq_pattern *from)
+{
+    unsigned tail = NIL;
+    to->head = NIL; to->count = 0; to->length = from->length; to->rate = from->rate;
+    append_copy(to, &tail, from->head, from->count, 0);
+}
+/* Copy on write: called before the first change of a pattern in a gesture. */
+static SEQ_SMALL void keep(unsigned tr, unsigned sq)
+{
+    if (undo_pending) { drop_undo(); undo_pending = 0; undo_dead = 0; }
+    unsigned n = sq * SEQ_TRACKS + tr, bit = 1U << (n & 7U);
+    if (undo_dead || (undo_map[n >> 3] & bit)) return;
+    const struct seq_pattern *p = &pat[sq][tr];
+    if (free_count < p->count + 1U) { drop_undo(); return; }
+    unsigned h = alloc_event();
+    struct seq_pattern copy;
+    copy_pattern(&copy, p);
+    pool[h].next = undo_first; pool[h].note = (uint8_t)n; pool[h].cond = 0;
+    set_header_list(h, copy.head);
+    undo_first = (uint16_t)h; undo_used = (uint16_t)(undo_used + p->count + 1U);
+    undo_map[n >> 3] |= (uint8_t)bit;
+}
+/* Called before a copy or a doubling changes length or rate. */
+static SEQ_SMALL void keep_shape(unsigned tr, unsigned sq)
+{
+    keep(tr, sq);
+    for (unsigned h = undo_first; h != NIL; h = pool[h].next) {
+        struct seq_event *e = &pool[h];
+        if (e->note != sq * SEQ_TRACKS + tr) continue;
+        if (!e->cond) { e->cond = 1; e->timing = pat[sq][tr].length; e->step = pat[sq][tr].rate; }
+        break;
+    }
 }
 
 /* ---- Outputs and voices ---- */
@@ -470,6 +533,7 @@ static SEQ_SMALL void cut(unsigned t, unsigned prev, unsigned id)
 {
     struct head *h = &play[t].h;
     unsigned next = pool[id].next;
+    keep(t, play[t].cur);
     if (h->cur == id) h->cur = (uint16_t)next;
     if (h->nxt == id) h->nxt = (uint16_t)next;
     unlink_after(playing(t), prev, id);
@@ -543,6 +607,13 @@ static SEQ_SMALL int condition(unsigned t, unsigned cond, uint32_t loops)
 static SEQ_SMALL void fire(unsigned t, struct seq_event *e, uint32_t loops)
 {
     if (e->step & FRESH) { e->step &= 127; return; }
+    if (held_tracks & (1U << t))            /* the key is still down: the player is sounding it */
+        for (unsigned i = 0; i < REC_HELD; ++i) {
+            const struct held *h = &held[i];
+            OP();
+            if (h->used && h->track == t && h->note == e->note && h->step == step_of((unsigned)(e - pool)) &&
+                h->sq == play[t].cur) return;
+        }
     /* Muted notes are still judged, so that PRE goes on as if heard. */
     if (!condition(t, e->cond, loops)) return;
     if ((tracks[t].flags & SEQ_FLAG_MUTED) || lane_silent(t, e->note)) return;
@@ -651,7 +722,8 @@ SEQ_SMALL void seq_init(void)
     memset(tracks, 0, sizeof tracks); memset(voice, 0, sizeof voice); memset(taken, 0, sizeof taken);
     memset(play, 0, sizeof play); memset(held, 0, sizeof held); memset(moves, 0, sizeof moves);
     memset(erase_map, 0, sizeof erase_map); memset(song, 0, sizeof song);
-    free_head = NIL; pool_top = 0; free_count = SEQ_EVENTS; undo_tracks = 0; erase_all = 0; fresh_tracks = 0;
+    free_head = NIL; pool_top = 0; free_count = SEQ_EVENTS; held_tracks = 0;
+    undo_first = NIL; undo_used = 0; undo_pending = 1; undo_dead = 0; memset(undo_map, 0, sizeof undo_map); erase_all = 0; fresh_tracks = 0;
     for (unsigned s = 0; s < SEQ_SEQUENCES; ++s)
         for (unsigned t = 0; t < SEQ_TRACKS; ++t) {
             struct seq_pattern *p = &pat[s][t];
@@ -696,6 +768,7 @@ SEQ_SMALL void seq_start(void)
     rewind_all();
     running = 1;
     if (song_active()) apply_entry(song_pos < song_count ? song_pos : 0U);
+    else for (unsigned t = 0; t < SEQ_TRACKS; ++t) if (play[t].chain_on) restart_track(t, play[t].chain_first, 0);
     realtime(0xfa);
 }
 SEQ_SMALL void seq_stop(void)
@@ -753,7 +826,7 @@ SEQ_SMALL void seq_set_free(int on)
 int seq_free(void) { return free_mode; }
 void seq_set_change(unsigned mode) { if (mode < SEQ_CHANGE_MODES) { change_mode = (uint8_t)mode; ++revision; } }
 unsigned seq_change(void) { return change_mode; }
-static void leave_song(void) { if (running && song_on) { song_on = 0; song_jump = -1; } }
+static void leave_song(void) { if (song_on) { song_on = 0; song_jump = -1; } }
 SEQ_SMALL void seq_select(unsigned tr, unsigned sq)
 {
     if (!valid(tr, sq)) return;
@@ -990,25 +1063,35 @@ SEQ_SMALL unsigned seq_find(unsigned t, unsigned sq, unsigned step, unsigned not
 }
 unsigned seq_free_events(void) { return free_count; }
 
-SEQ_SMALL unsigned seq_note_add(unsigned t, unsigned sq, unsigned step, unsigned note, unsigned velocity, unsigned gate_ticks)
+/* Add or replace a note; nothing happens when it is there exactly so. */
+static SEQ_SMALL unsigned note_put(unsigned t, unsigned sq, unsigned step, unsigned note, unsigned velocity, unsigned gate, unsigned timing)
 {
-    if (!valid(t, sq) || step >= SEQ_STEPS || note > 127) return NIL;
     struct seq_pattern *p = &pat[sq][t];
     unsigned prev, notes = 0, id = seek(p, step, &prev);
     for (; id != NIL && step_of(id) == step; prev = id, id = pool[id].next) {
         if (pool[id].note == note) break;
         notes += !is_lock(&pool[id]);
     }
-    if (id == NIL || step_of(id) != step) {
-        if (notes >= SEQ_STEP_NOTES || (id = alloc_event()) == NIL) return NIL;
+    if (id != NIL && step_of(id) == step) {
+        const struct seq_event *e = &pool[id];
+        if (e->velocity == velocity && e->gate == gate && e->timing == timing && e->cond == SEQ_COND_ALWAYS) return id;
+        keep(t, sq);
+    } else {
+        if (notes >= SEQ_STEP_NOTES || (!free_count && !undo_used)) return NIL;
+        keep(t, sq);
+        id = alloc_event();
         link_after(p, prev, id);
     }
     struct seq_event *e = &pool[id];
-    e->step = (uint8_t)step; e->note = (uint8_t)note;
-    e->velocity = (uint8_t)(velocity < 1 ? 1 : velocity > 127 ? 127 : velocity);
-    e->gate = (uint8_t)seq_gate_code(gate_ticks); e->timing = 32; e->cond = SEQ_COND_ALWAYS;
+    e->step = (uint8_t)step; e->note = (uint8_t)note; e->velocity = (uint8_t)velocity;
+    e->gate = (uint8_t)gate; e->timing = (uint8_t)timing; e->cond = SEQ_COND_ALWAYS;
     touch(t, sq);
     return id;
+}
+SEQ_SMALL unsigned seq_note_add(unsigned t, unsigned sq, unsigned step, unsigned note, unsigned velocity, unsigned gate_ticks)
+{
+    if (!valid(t, sq) || step >= SEQ_STEPS || note > 127) return NIL;
+    return note_put(t, sq, step, note, velocity < 1 ? 1 : velocity > 127 ? 127 : velocity, seq_gate_code(gate_ticks), 32);
 }
 /* The event before id in the pattern, or -1 when id is not in it. */
 static SEQ_SMALL int before(const struct seq_pattern *p, unsigned id)
@@ -1020,12 +1103,15 @@ static SEQ_SMALL int before(const struct seq_pattern *p, unsigned id)
 SEQ_SMALL void seq_note_change(unsigned t, unsigned sq, unsigned id, int velocity, int gate_ticks, int nudge, int ratchet, int cond)
 {
     if (!valid(t, sq) || before(&pat[sq][t], id) < 0 || is_lock(&pool[id])) return;
-    struct seq_event *e = &pool[id];
-    if (velocity != NOTHING) e->velocity = (uint8_t)clampi(velocity, 1, 127);
-    if (gate_ticks != NOTHING) e->gate = (uint8_t)seq_gate_code((unsigned)clampi(gate_ticks, 1, 2004));
-    if (nudge != NOTHING) e->timing = (uint8_t)((e->timing & 0xc0) | (clampi(nudge, -24, 23) + 32));
-    if (ratchet != NOTHING) e->timing = (uint8_t)((e->timing & 0x3f) | ((clampi(ratchet, 1, 4) - 1) << 6));
-    if (cond != NOTHING) e->cond = (uint8_t)clampi(cond, 0, SEQ_COND_LAST);
+    struct seq_event e = pool[id];
+    if (velocity != NOTHING) e.velocity = (uint8_t)clampi(velocity, 1, 127);
+    if (gate_ticks != NOTHING) e.gate = (uint8_t)seq_gate_code((unsigned)clampi(gate_ticks, 1, 2004));
+    if (nudge != NOTHING) e.timing = (uint8_t)((e.timing & 0xc0) | (clampi(nudge, -24, 23) + 32));
+    if (ratchet != NOTHING) e.timing = (uint8_t)((e.timing & 0x3f) | ((clampi(ratchet, 1, 4) - 1) << 6));
+    if (cond != NOTHING) e.cond = (uint8_t)clampi(cond, 0, SEQ_COND_LAST);
+    if (!memcmp(&e, &pool[id], sizeof e)) return;
+    keep(t, sq);
+    pool[id] = e;
     touch(t, sq);
 }
 int seq_event_nudge(unsigned id)
@@ -1041,26 +1127,34 @@ SEQ_SMALL unsigned seq_lock_set(unsigned t, unsigned sq, unsigned step, unsigned
     if (!valid(t, sq) || step >= SEQ_STEPS || slot >= SEQ_SLOTS) return NIL;
     struct seq_pattern *p = &pat[sq][t];
     if (offset >= p->rate) offset = p->rate - 1U;
-    unsigned prev, after, locks = 0, found = NIL, id = seek(p, step, &prev);
+    if (value > 127) value = 127;
+    revert = revert != 0;
+    unsigned prev, after, locks = 0, others = 0, found = NIL, id = seek(p, step, &prev);
+    for (unsigned at = id; at != NIL && step_of(at) == step && is_lock(&pool[at]); at = pool[at].next) {
+        ++locks;
+        if (pool[at].note != 128 + slot) continue;
+        if (found == NIL && pool[at].timing == offset) found = at; else ++others;
+    }
+    if (found != NIL) {
+        if (pool[found].velocity == value && pool[found].cond == revert && !(revert && others)) return found;
+    } else if (!(revert && others) && (locks >= SEQ_STEP_LOCKS || (!free_count && !undo_used))) return NIL;
+    keep(t, sq);
     after = prev;
     for (unsigned next; id != NIL && step_of(id) == step && is_lock(&pool[id]); id = next) {
-        struct seq_event *e = &pool[id];
+        const struct seq_event *e = &pool[id];
         next = e->next;
-        if (e->note == 128 + slot) {
-            if (found == NIL && e->timing == offset) found = id;
-            else if (revert || e->timing == offset) { unlink_after(p, prev, id); continue; }
-        }
-        ++locks; prev = id;
+        /* A REVERT lock replaces the slot's other locks. */
+        if (e->note == 128 + slot && id != found && revert) { unlink_after(p, prev, id); continue; }
+        prev = id;
         if (e->timing <= offset) after = id;
     }
     if (found == NIL) {
-        /* A REVERT lock replaces the slot's locks, so reuse one of them. */
-        if (locks >= SEQ_STEP_LOCKS || (found = alloc_event()) == NIL) return NIL;
+        if ((found = alloc_event()) == NIL) return NIL;
         link_after(p, after, found);
     }
     struct seq_event *e = &pool[found];
-    e->step = (uint8_t)step; e->note = (uint8_t)(128 + slot); e->velocity = (uint8_t)(value > 127 ? 127 : value);
-    e->gate = 0; e->timing = (uint8_t)offset; e->cond = revert != 0;
+    e->step = (uint8_t)step; e->note = (uint8_t)(128 + slot); e->velocity = (uint8_t)value;
+    e->gate = 0; e->timing = (uint8_t)offset; e->cond = (uint8_t)revert;
     touch(t, sq);
     return found;
 }
@@ -1080,6 +1174,7 @@ static SEQ_SMALL void remove_where(unsigned t, unsigned sq, int step, int note, 
         next = e->next;
         if ((only != NIL && id != only) || (step >= 0 && (int)step_of(id) != step) ||
             (note >= 0 && e->note != note) || (note == -1 && is_lock(e))) { prev = id; continue; }
+        keep(t, sq);
         unlink_after(p, prev, id); ++removed;
     }
     if (removed) touch(t, sq);
@@ -1092,33 +1187,44 @@ void seq_lane_clear(unsigned t, unsigned sq, unsigned note)
 void seq_lock_clear(unsigned t, unsigned sq, unsigned slot)
 { if (valid(t, sq) && slot < SEQ_SLOTS) remove_where(t, sq, -1, (int)(128 + slot), NIL); }
 void seq_pattern_clear(unsigned t, unsigned sq)
-{ if (valid(t, sq)) { free_list(&pat[sq][t]); touch(t, sq); } }
+{
+    if (!valid(t, sq) || !pat[sq][t].count) return;
+    keep(t, sq);
+    free_list(&pat[sq][t]);
+    touch(t, sq);
+}
 
-/* Copy a list, adding `shift` to the step of events below `limit`, after *tail.
- * The caller has reserved the events. */
-static SEQ_SMALL void append_copy(struct seq_pattern *to, unsigned *tail, unsigned from, unsigned count, unsigned shift)
+static SEQ_SMALL int same_pattern(const struct seq_pattern *a, const struct seq_pattern *b)
 {
-    for (; count--; from = pool[from].next) {
-        unsigned id = alloc_event();
-        pool[id] = pool[from];
-        pool[id].step = (uint8_t)((pool[from].step & 127U) + shift);
-        link_after(to, *tail, id);
-        *tail = id;
+    if (a->count != b->count || a->length != b->length || a->rate != b->rate) return 0;
+    for (unsigned i = a->head, k = b->head; i != NIL; i = pool[i].next, k = pool[k].next) {
+        const struct seq_event *x = &pool[i], *y = &pool[k];
+        OP();
+        if ((x->step & 127) != (y->step & 127) || x->note != y->note || x->velocity != y->velocity ||
+            x->gate != y->gate || x->timing != y->timing || x->cond != y->cond) return 0;
     }
+    return 1;
 }
-static SEQ_SMALL void copy_pattern(struct seq_pattern *to, const struct seq_pattern *from)
-{
-    unsigned tail = NIL;
-    to->head = NIL; to->count = 0; to->length = from->length; to->rate = from->rate;
-    append_copy(to, &tail, from->head, from->count, 0);
-}
+/* Copy n neighbouring patterns, all or nothing. */
 static SEQ_SMALL int copy_range(unsigned t, unsigned sq, unsigned to_t, unsigned to_sq, unsigned n)
 {
-    unsigned need = 0, have = 0;
-    for (unsigned i = 0; i < n; ++i) { need += pat[sq][t + i].count; have += pat[to_sq][to_t + i].count; }
-    if (free_count + have < need && !reserve(need - have)) return -1;
-    for (unsigned i = 0; i < n; ++i) free_list(&pat[to_sq][to_t + i]);
+    unsigned need = 0, have = 0, differ = 0;
     for (unsigned i = 0; i < n; ++i) {
+        if (same_pattern(&pat[sq][t + i], &pat[to_sq][to_t + i])) continue;
+        differ |= 1U << i;
+        need += pat[sq][t + i].count; have += pat[to_sq][to_t + i].count;
+    }
+    if (free_count + undo_used + have < need) return -1;
+    for (unsigned i = 0; i < n; ++i) {
+        const struct seq_pattern *from = &pat[sq][t + i], *to = &pat[to_sq][to_t + i];
+        if (!(differ & (1U << i))) continue;
+        if (from->length != to->length || from->rate != to->rate) keep_shape(to_t + i, to_sq);
+        else keep(to_t + i, to_sq);
+    }
+    if (free_count + have < need) (void)reserve(need - have);
+    for (unsigned i = 0; i < n; ++i) if (differ & (1U << i)) free_list(&pat[to_sq][to_t + i]);
+    for (unsigned i = 0; i < n; ++i) {
+        if (!(differ & (1U << i))) continue;
         copy_pattern(&pat[to_sq][to_t + i], &pat[sq][t + i]);
         touch(to_t + i, to_sq);
     }
@@ -1145,8 +1251,10 @@ SEQ_SMALL int seq_pattern_double(unsigned t, unsigned sq)
         need += step_of(id) < length;
         hidden += step_of(id) >= length && step_of(id) < 2 * length;
     }
-    if (free_count + hidden < need && !reserve(need - hidden)) return -1;
+    if (free_count + undo_used + hidden < need) return -1;
+    keep_shape(t, sq);
     for (unsigned s = length; s < 2 * length; ++s) remove_where(t, sq, (int)s, -2, NIL);
+    (void)reserve(need);
     unsigned tail;
     (void)seek(p, length, &tail);
     append_copy(p, &tail, p->head, need, length);
@@ -1164,37 +1272,36 @@ SEQ_SMALL void seq_used(unsigned t, unsigned sq, int note, uint32_t mask[4])
 }
 
 /* ---- Undo ---- */
-SEQ_SMALL int seq_undo_mark(unsigned t, unsigned sq)
-{
-    drop_undo();
-    if (t > SEQ_TRACKS || sq >= SEQ_SEQUENCES) return -1;
-    unsigned mask = t == SEQ_TRACKS ? 0xffffU : 1U << t, need = 0;
-    for (unsigned i = 0; i < SEQ_TRACKS; ++i) if (mask & (1U << i)) need += pat[sq][i].count;
-    if (need > free_count) return -1;
-    for (unsigned i = 0; i < SEQ_TRACKS; ++i)
-        if (mask & (1U << i)) copy_pattern(&saved[i], &pat[sq][i]);
-    undo_tracks = (uint16_t)mask; undo_sq = (uint8_t)sq;
-    return 0;
-}
+void seq_undo_begin(void) { undo_pending = 1; }
+void seq_undo_forget(void) { drop_undo(); undo_pending = 1; }
+void seq_undo_shape(unsigned t, unsigned sq) { if (valid(t, sq)) keep_shape(t, sq); }
+static void finish_held(struct held *h);
 SEQ_SMALL int seq_undo(void)
 {
-    if (!undo_tracks) return -1;
-    for (unsigned t = 0; t < SEQ_TRACKS; ++t) {
-        if (!(undo_tracks & (1U << t))) continue;
-        struct seq_pattern swap = pat[undo_sq][t];
-        pat[undo_sq][t] = saved[t]; saved[t] = swap;
-        clear_fresh(&saved[t]);
-        touch(t, undo_sq);
+    if (undo_first == NIL) return -1;
+    /* What is being recorded ends here; its lock ids go into the store. */
+    for (unsigned i = 0; i < REC_HELD; ++i) if (held[i].used) finish_held(&held[i]);
+    memset(moves, 0, sizeof moves);
+    for (unsigned h = undo_first; h != NIL; h = pool[h].next) {
+        unsigned t = pool[h].note % SEQ_TRACKS, sq = pool[h].note / SEQ_TRACKS, count = 0;
+        struct seq_pattern *p = &pat[sq][t], out_of = *p;
+        p->head = (uint16_t)header_list(h);
+        for (unsigned id = p->head; id != NIL; id = pool[id].next) { OP(); ++count; }
+        p->count = (uint16_t)count;
+        set_header_list(h, out_of.head);
+        clear_fresh(&out_of);
+        undo_used = (uint16_t)(undo_used + out_of.count - count);
+        if (pool[h].cond) {
+            p->length = pool[h].timing; p->rate = pool[h].step;
+            pool[h].timing = out_of.length; pool[h].step = out_of.rate;
+        }
+        touch(t, sq);
     }
+    undo_pending = 1;
     return 0;
 }
-int seq_can_undo(void) { return undo_tracks != 0; }
-SEQ_SMALL unsigned seq_undo_events(void)
-{
-    unsigned n = 0;
-    for (unsigned t = 0; t < SEQ_TRACKS; ++t) if (undo_tracks & (1U << t)) n += saved[t].count;
-    return n;
-}
+int seq_can_undo(void) { return undo_first != NIL; }
+unsigned seq_undo_events(void) { return undo_used; }
 
 /* ---- Recording ---- */
 void seq_set_record_grid(unsigned ticks, unsigned strength)
@@ -1206,13 +1313,22 @@ void seq_set_record_grid(unsigned ticks, unsigned strength)
 unsigned seq_record_grid(void) { return rec_grid; }
 unsigned seq_record_strength(void) { return rec_strength; }
 
+/* The release belongs to the gesture that recorded the note: it never starts
+ * or fills an undo group. */
 static SEQ_SMALL void finish_held(struct held *h)
 {
     h->used = 0;
+    held_tracks = 0;
+    for (unsigned i = 0; i < REC_HELD; ++i) if (held[i].used) held_tracks |= (uint16_t)(1U << held[i].track);
     unsigned id = seq_find(h->track, h->sq, h->step, h->note);
     if (id == NIL) return;
-    uint32_t ticks = tick - h->start;
-    pool[id].gate = (uint8_t)seq_gate_code(ticks < MIN_REC_GATE ? MIN_REC_GATE : ticks);
+    unsigned cap = span_of(&pat[h->sq][h->track]) - 1U, ticks = tick - h->start;
+    if (ticks < MIN_REC_GATE) ticks = MIN_REC_GATE;
+    if (ticks > cap) ticks = cap;
+    unsigned code = seq_gate_code(ticks);
+    if (seq_gate_ticks(code) > cap) --code;
+    if (pool[id].gate == code) return;
+    pool[id].gate = (uint8_t)code;
     touch(h->track, h->sq);
 }
 SEQ_SMALL unsigned seq_record_on(unsigned t, unsigned note, unsigned velocity)
@@ -1244,9 +1360,10 @@ SEQ_SMALL unsigned seq_record_on(unsigned t, unsigned note, unsigned velocity)
         int e = (miss < 0 ? -miss : miss) * 256 + (n < 0 ? -n : n);
         if (e < error) { error = e; step = s % length; nudge = n; fire_at = base + n; }
     }
-    unsigned id = seq_note_add(t, sq, (unsigned)step, note, velocity, (unsigned)rate);
+    unsigned id = note_put(t, sq, (unsigned)step, note, velocity < 1 ? 1 : velocity > 127 ? 127 : velocity,
+                           seq_gate_code((unsigned)rate), (unsigned)(nudge + 32));
     if (id == NIL) return NIL;
-    pool[id].timing = (uint8_t)(nudge + 32);
+    pool[id].step &= 127;
     if (fire_at >= now) { pool[id].step |= FRESH; fresh_tracks |= (uint16_t)(1U << t); }
     struct held *slot = NULL;
     for (unsigned i = 0; i < REC_HELD; ++i) {
@@ -1256,6 +1373,7 @@ SEQ_SMALL unsigned seq_record_on(unsigned t, unsigned note, unsigned velocity)
     if (slot) {
         slot->used = 1; slot->track = (uint8_t)t; slot->sq = (uint8_t)sq; slot->step = (uint8_t)step;
         slot->note = (uint8_t)note; slot->start = tick;
+        held_tracks |= (uint16_t)(1U << t);
     }
     return id;
 }
@@ -1270,8 +1388,9 @@ SEQ_SMALL void seq_record_control(unsigned t, unsigned slot, unsigned value)
     if (value > 127) value = 127;
     struct move *m = find_move(t, slot);
     if (m && m->value == value) return;
-    if (m && tick - m->written < 6 && pool[m->id].note == 128 + slot) {
+    if (m && m->id != NIL && tick - m->written < 6) {
         /* Too soon for another lock: the last one takes the newer value. */
+        keep(t, play[t].cur);
         pool[m->id].velocity = m->value = (uint8_t)value; m->moved = tick;
         ++revision;
         return;
