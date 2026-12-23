@@ -534,7 +534,7 @@ static void sq_draw_lines(void)             /* menu and song: 8 large rows */
     }
     char s[44];
     if (menu) { char *p = sq_put(s, "BLUE: TRACK "); sq_number(p, sq.track + 1L, 1); }
-    else { char *p = sq_put(s, "K3 TIMES K4< DELETE K5 LOOP "); p = sq_put(p, seq_song_looped() ? "ON" : "OFF"); p = sq_put(p, " K6 SONG "); sq_put(p, seq_song_on() ? "ON" : "OFF"); }
+    else { char *p = sq_put(s, "K3 X  K4< DEL  K5 LOOP "); p = sq_put(p, seq_song_looped() ? "ON" : "OFF"); p = sq_put(p, "  K6 SONG "); sq_put(p, seq_song_on() ? "ON" : "OFF"); }
     if (sq_changed(W_HINT, sq_sig(sq.view, s))) { paint_fill(0, 218, 240, 22, BACK); text(2, 224, s, 1, C_CAPTION, BACK); }
 }
 static void sq_draw_faders(void)
