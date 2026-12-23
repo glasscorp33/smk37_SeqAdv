@@ -30,7 +30,8 @@ timing correct, its strength, transpose. SHIFT + a key does what is printed abov
 ## Make a beat (T-8)
 
 1. At home, tap pad 3 (T-8 DRUMS), then SEQ.
-2. Press a key to choose a sound, then tap the pads: 16 pads = 16 steps.
+2. Press a key to choose a sound (the lowest key is the bass drum), then tap the
+   pads: 16 pads = 16 steps.
 3. SEQ PLAY. Tap SEQ again to see all sounds at once.
 
 ## Record a line (S-1)
@@ -48,6 +49,7 @@ Hold its pad and turn a knob: note, velocity, length, nudge, chance, condition,
 ratchet. Keys played while holding it replace its notes.
 Tap KNOB BANK for the track's own knobs: now hold a step and turn CUTOFF, and only
 that step gets it (yellow). Hold FX and turn the knob to remove it.
+Hold FX and turn a step knob (velocity, length...) to set it back to normal.
 
 ## Play live
 
@@ -65,7 +67,8 @@ K4 left: delete. K5: loop. K6 right: song on. (Also: hold SEQ, K3.)
 
 Your work is stored by itself a few seconds after you stop and stop touching the panel,
 and is there again at power-on. SHIFT + SEQ REC keeps it as a project; hold GLOBE to
-open one of 15. Nothing is ever written while the sequencer plays.
+open one of 15. If your current work is not in a project yet, the screen says NOT SAVED:
+press the pad again to open anyway. Nothing is ever written while the sequencer plays.
 
 **The first save overwrites M-VAVE's own projects and samples** in the unit's memory.
 Your full backup made with M-Harbour brings them back if you return to that firmware.
@@ -80,3 +83,14 @@ Names, knob labels and CC numbers: the browser editor.
 ## Following another clock
 
 Menu CLOCK IN: USB or BLUETOOTH. SEQ PLAY then waits for that clock.
+
+## The browser editor
+
+`web/editor/index.html` (or the smk37-editor download of a GitHub build). Open it in
+Chrome or Edge with the SMK on USB, press Connect and allow MIDI.
+
+- **Instruments**: name, channel, output, knob and fader labels and CC numbers of each
+  track, with templates. Sending an instrument never changes the sequences, so another
+  synth can take over a track at any time.
+- **Sequences**: piano roll or drum grid with the mouse.
+- **Backup**: the whole project as a file on the computer, and back.
