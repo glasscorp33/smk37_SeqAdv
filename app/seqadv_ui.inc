@@ -123,6 +123,8 @@ static struct {
     uint32_t work_revision, work_check;     /* what the work slot holds */
     uint32_t kept_revision, kept_check;     /* what the project slot holds */
     uint32_t run_revision, run_check;       /* what the running save writes */
+    uint8_t store_full /* the work cannot be stored */, delete_slot /* PROJECTS, K2: slot + 1 */, shift_first;
+    uint32_t open_revision;
     uint8_t store_ok, store_held /* the editor is reading or writing */, want_slot, open_slot, confirm_slot, save_slot, saving, dirty;
     /* big message: last control touched, or a notice */
     char toast_name[14], toast_value[14]; uint32_t toast_until; int16_t toast_bar;
@@ -237,6 +239,7 @@ static void sq_toast(const char *name, const char *value, int bar);
  * stays valid) and do it again after the stop. */
 static void sq_save_interrupt(void)
 {
+    sq.open_slot = SQ_NONE;                 /* playing goes on with what is there */
     if (!sq.saving) return;
     store_save_cancel(); sq.saving = 0;
     if (sq.save_slot != STORE_SLOTS - 1 && sq.want_slot == SQ_NONE) sq.want_slot = sq.save_slot;
@@ -244,8 +247,8 @@ static void sq_save_interrupt(void)
 static void sq_play(void)
 {
     if (sq_playing()) return;
-    if (pr.clock_in) { sq.follow = 1; sq_toast("WAITING", "FOR CLOCK", -1); return; }  /* starts on the next pulse */
     sq_save_interrupt();
+    if (pr.clock_in) { sq.follow = 1; sq_toast("WAITING", "FOR CLOCK", -1); return; }  /* starts on the next pulse */
     if (sq.rec) seq_undo_begin();           /* one take = one undo */
     sq.earlies = 0;
     sq_late_reset();
@@ -305,14 +308,16 @@ static void sq_follow(void)
         last = at;
         if (have == PULSE_WINDOW + 1) { memmove(seen, seen + 1, PULSE_WINDOW * sizeof seen[0]); --have; }
         seen[have++] = at;
-        uint32_t pulse = have > 1 ? (at - seen[0]) / (have - 1U) : 500000U;
+        /* One pulse says nothing about the tempo yet: assume the slowest, so
+         * nothing runs ahead, and take the phase as it is on the next two. */
+        uint32_t pulse = have > 1 ? (at - seen[0]) / (have - 1U) : 2000000U;
         if (have > 16) {
             uint32_t recent = (at - seen[have - 9U]) / 8U, difference = recent > pulse ? recent - pulse : pulse - recent;
             if (difference > pulse / 12U) { memmove(seen, seen + have - 9U, 9U * sizeof seen[0]); have = 9; pulse = recent; }
         }
         if (pulse < 200000U) pulse = 200000U;                   /* 300 BPM */
         if (pulse > 2000000U) pulse = 2000000U;                 /* 30 BPM */
-        uint32_t period = pulse / 4U, bpm = (60000000U + pulse / 2U) / pulse;
+        uint32_t period = pulse / 4U, bpm = have > 1 ? (60000000U + pulse / 2U) / pulse : seqadv_clock.bpm;
         if (sq.follow == 1) {               /* this pulse is tick 0 */
             sq_save_interrupt();
             if (sq.rec) seq_undo_begin();
@@ -328,7 +333,7 @@ static void sq_follow(void)
             int32_t error = (int32_t)(at - (seqadv_clock.next + (count * 4U - seqadv_clock.produced) * period));
             int32_t far = (int32_t)(pulse * 6U), step = error / (pr.clock_in == FM1_MIDI_BLE ? 12 : 6), most = (int32_t)period / 2;
             if (error > far || error < -far) step = error > 0 ? most * 2 : -most;       /* lost pulses: catch up without a jump */
-            seqadv_clock.next += (uint32_t)(step > most * 2 ? most * 2 : step < -most ? -most : step);
+            seqadv_clock.next += (uint32_t)(count <= 2 ? error : step > most * 2 ? most * 2 : step < -most ? -most : step);
             seqadv_clock.period = period; seqadv_clock.rem = seqadv_clock.acc = 0; seqadv_clock.bpm = bpm;
             sq_unlock(state);
         } else seqadv_clock.bpm = bpm;
@@ -478,11 +483,9 @@ static uint32_t sq_project_check(void)
     pr.transpose = (uint8_t)(seq_transposition() ? seq_transposition() + 64 : 0);
     return signature(5381U, &pr, sizeof pr);
 }
-static const struct store_flash sq_flash = {
-    /* The SDK's size_t is 32 bit on the device and in the simulator. */
-    (int (*)(uint32_t, void *, uint32_t))fm1_flash_read,
-    (int (*)(uint32_t, const void *, uint32_t))fm1_flash_write, fm1_flash_erase };
-_Static_assert(sizeof(size_t) == sizeof(uint32_t), "flash callbacks");
+static int sq_flash_read(uint32_t at, void *data, uint32_t bytes) { return fm1_flash_read(at, data, bytes); }
+static int sq_flash_write(uint32_t at, const void *data, uint32_t bytes) { return fm1_flash_write(at, data, bytes); }
+static const struct store_flash sq_flash = {sq_flash_read, sq_flash_write, fm1_flash_erase};
 static void sq_all_off(void);
 static int sq_load(unsigned slot);
 static void sq_save(unsigned slot)
@@ -504,6 +507,7 @@ static void sq_open(unsigned slot)
     }
     sq.confirm_slot = SQ_NONE;
     sq_stop(); play_release_all();
+    sq.open_revision = seq_revision();
     sq.open_slot = (uint8_t)slot;           /* sq_save_poll: after a save that is still waiting */
 }
 /* Every frame: autosave of the work, one slice of a running save, opening. */
@@ -526,18 +530,19 @@ static void sq_save_poll(uint32_t now)
         if (r == 1) return;
         sq.saving = 0;
         if (sq.save_slot == SQ_WORK_SLOT) {
-            if (!r) { sq.work_revision = sq.run_revision; sq.work_check = sq.run_check; }
+            if (!r) { sq.work_revision = sq.run_revision; sq.work_check = sq.run_check; sq.dirty = sq.store_full = 0; looked = now; }
         } else if (!r) {
             sq.kept_revision = sq.run_revision; sq.kept_check = sq.run_check;
             sq_toast("SAVED", store_name(sq.save_slot), -1);
         } else if (seq_revision() != sq.run_revision) { if (sq.want_slot == SQ_NONE) sq.want_slot = sq.save_slot; }   /* edited meanwhile: again */
-        else sq_toast("SAVE", "FAILED", -1);
+        else { sq_toast("SAVE", "FAILED", -1); sq.open_slot = SQ_NONE; }     /* do not open over what could not be saved */
         return;
     }
     unsigned wanted = sq.want_slot != SQ_NONE;
     if (!wanted && sq.open_slot != SQ_NONE) {
         unsigned slot = sq.open_slot;
         sq.open_slot = SQ_NONE;
+        if (seq_revision() != sq.open_revision) { sq_toast("NOT OPENED", "EDITED", -1); return; }
         int r = sq_load(slot);
         sq_toast(r ? "DAMAGED" : "OPENED", store_name(slot), -1);
         return;
@@ -551,7 +556,7 @@ static void sq_save_poll(uint32_t now)
     sq_stream_at = 0; seq_save_begin();
     struct store_stream stream = {(uint32_t)sizeof pr + seq_save_size(), sq_stream_read};
     int r = store_save_begin(slot, name, &stream);
-    if (r) { sq_toast("SAVE", r == -2 ? "STORAGE FULL" : "FAILED", -1); sq.retry_at = now + 60000U; }
+    if (r) { sq_toast("SAVE", r == -2 ? "STORAGE FULL" : "FAILED", -1); sq.retry_at = now + 60000U; sq.open_slot = SQ_NONE; sq.store_full = r == -2; }
     else { sq.saving = 1; sq.save_slot = (uint8_t)slot; }
 }
 
@@ -671,6 +676,7 @@ static int sq_load(unsigned slot)
 /* Once at start-up, from groove_screen_init. */
 static void sq_boot(void)
 {
+    memset(&sq, 0, sizeof sq);
     seq_set_out(&sq_out);
     seq_init();
     play_init(sq_play_out);
@@ -1033,6 +1039,14 @@ static void sq_pad(unsigned id, unsigned velocity)
         sq_apply(); return;
     case B_GLOBE:
         if (id >= SQ_PROJECTS) return;
+        if (sq.delete_slot) {
+            if (sq.delete_slot != id + 1U) return;
+            sq.delete_slot = 0;
+            if (sq_playing() || seqadv_clock.running || sq.saving) { sq_toast("DELETE", "STOP FIRST", -1); return; }
+            sq_toast(store_delete(id) ? "NOT DELETED" : "DELETED", "", -1);
+            sq.kept_revision = ~seq_revision(); sq.retry_at = fm1_millis(); sq.store_full = 0;
+            return;
+        }
         if (sq.shift || !store_used(id)) { pr.slot = (uint8_t)id; sq_save(id); }
         else sq_open(id);
         return;
@@ -1080,7 +1094,9 @@ static void sq_button_tap(unsigned id)
     case B_CHORD: sq.chord_on ^= 1U; sq_toast("CHORD", sq.chord_on ? play_chord_name(pr.chord) : "OFF", -1); break;
     case B_REPEAT: sq.repeat_on = !sq.repeat_was; sq_toast("NOTE REPEAT", sq.repeat_on ? "ON" : "OFF", -1); break;
     case B_FX: sq_undo(); return;
-    case B_GLOBE: sq.view = sq.view == VIEW_MAIN ? VIEW_MENU : VIEW_MAIN; return;
+    case B_GLOBE:
+        if (sq.shift_first) { sq.view = sq.view == VIEW_DIAG ? VIEW_MAIN : VIEW_DIAG; return; }
+        sq.view = sq.view == VIEW_MAIN ? VIEW_MENU : VIEW_MAIN; return;
     default: return;
     }
     sq_apply();
@@ -1090,8 +1106,8 @@ static void sq_button(unsigned id, int down)
     switch (id) {
     case B_PARA: case B_SEQ: case B_PATCH: case B_ARP: case B_REPEAT: case B_SCALE: case B_CHORD: case B_FX: case B_GLOBE:
         if (down) {
-            if (id == B_GLOBE && sq.shift) { sq.view = sq.view == VIEW_DIAG ? VIEW_MAIN : VIEW_DIAG; return; }
             if (sq.hold != SQ_NONE) return;
+            sq.shift_first = sq.shift; sq.delete_slot = 0;
             sq.hold = (uint8_t)id; sq.hold_used = 0; sq.hold_since = fm1_millis(); sq.seq_first = SQ_NONE; sq.erase_fresh = 1;
             if (id == B_REPEAT) { sq.repeat_was = sq.repeat_on; sq.repeat_on = 1; sq_apply(); }
         } else if (sq.hold == id) {
@@ -1133,6 +1149,7 @@ static void sq_button(unsigned id, int down)
 
 static const char *const sq_global_names[8];
 static void sq_global_text(unsigned id, char *s);
+static void sq_editor_yield(void);          /* seqadv_remote.inc */
 /* Pad LED frame mode (app/board/panel.c, DIAG LED view). */
 static unsigned sq_led_mode_now;
 static void sq_led_mode(int delta)
@@ -1259,6 +1276,15 @@ static void sq_encoder(unsigned id, int delta)
         return;
     }
     if (sq.hold == B_SCALE) { if (!id) pr.root = (uint8_t)sq_clamp(pr.root + delta, 0, 11); sq.hold_used = 1; sq_apply(); return; }
+    if (sq.hold == B_GLOBE) {               /* K2: choose a project to delete, then tap its pad */
+        sq.hold_used = 1;
+        if (id != 1) return;
+        int n = sq.delete_slot;
+        do n += delta > 0 ? 1 : -1; while (n > 0 && n <= SQ_PROJECTS && !store_used((unsigned)n - 1U));
+        if (n >= 0 && n <= SQ_PROJECTS) sq.delete_slot = (uint8_t)n;
+        if (sq.delete_slot) { char s[14]; sq_number(sq_put(s, "TAP PAD "), sq.delete_slot, 1); sq_toast("DELETE?", s, -1); }
+        return;
+    }
     if (sq.hold == B_SEQ) {
         sq.hold_used = 1;
         if (id == 0) seq_set_free(delta > 0);
@@ -1364,6 +1390,9 @@ void seqadv_event(unsigned kind, unsigned id, int value)
         }
         return;
     }
+    /* A pattern arriving from the editor and an edit on the panel exclude each other. */
+    if (value && kind != SMK37_PRESSURE && kind != SMK37_FADER && kind != SMK37_PEDAL &&
+        (kind != SMK37_KEY || sq.pads == PADS_STEP || sq.hold != SQ_NONE)) sq_editor_yield();
     if (value && kind != SMK37_PRESSURE && kind != SMK37_FADER) {
         if (sq.shift) sq.shift_used = 1;
         if (sq.hold != SQ_NONE && !(kind == SMK37_BUTTON && id == sq.hold)) sq.hold_used = 1;

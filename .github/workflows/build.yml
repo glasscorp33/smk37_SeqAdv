@@ -125,6 +125,10 @@ jobs:
               -Iapp tests/seqadv/test_$unit.c app/seqadv_$unit.c -o test_${unit}_sanitized
             ./test_${unit}_sanitized
           done
+          cc -std=gnu11 -O1 -g -fwrapv -w -DFM1_HOST_TEST -DFM1_OPEN_WEB -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+            -Iweb/engine -Iweb/synth -Ithird_party/synth -Isdk/include -Iapp/synth -Iapp \
+            $(find app web third_party/synth -name '*.c' -not -path 'app/board/*') tests/seqadv/fuzz_panel.c -lm -o fuzz_panel
+          ./fuzz_panel 1 41 10000
 
   simulator:
     name: Browser simulator

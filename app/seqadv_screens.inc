@@ -216,6 +216,10 @@ static void sq_cell(unsigned i, struct sq_cell *c)
         return;
     case B_REPEAT: if (!i) { sq_put(c->name, "RATE"); sq_rate_name(c->value, pr.repeat_rate); } return;
     case B_SCALE: if (!i) { sq_put(c->name, "ROOT"); char *p = sq_note_name(c->value, pr.root); p[-2] = 0; } return;
+    case B_GLOBE:
+        if (!i) { sq_put(c->name, "FREE"); sq_put(sq_number(c->value, (long)(store_free() / 1024U), 1), "K"); }
+        else if (i == 1) { sq_put(c->name, "DELETE"); if (sq.delete_slot) sq_number(c->value, sq.delete_slot, 1); else sq_put(c->value, "-"); }
+        return;
     case B_SEQ:
         if (!i) { sq_put(c->name, "TRACKS"); sq_put(c->value, seq_free() ? "FREE" : "LINK"); }
         else if (i == 1) { sq_put(c->name, "CHANGE"); sq_put(c->value, change[seq_change()]); }
@@ -374,7 +378,7 @@ static void sq_draw_title(void)
     case B_SCALE: p = sq_put(s, "TRANSPOSE "); sq_signed(p, seq_transposition()); hint = "KEYS: TRANSPOSE   PADS: SCALE"; break;
     case B_CHORD: sq_put(s, "CHORD"); hint = "MEM: LAST CHORD PLAYED"; break;
     case B_FX: sq_put(s, "ERASE"); hint = "TOUCH A PAD, KEY OR KNOB"; break;
-    case B_GLOBE: sq_put(s, "PROJECTS"); hint = "OPEN   SHIFT: SAVE HERE"; break;
+    case B_GLOBE: sq_put(s, "PROJECTS"); hint = "PAD: OPEN   SHIFT + PAD: SAVE HERE"; break;
     default: held = 0; break;
     }
     if (!held) {
@@ -556,8 +560,9 @@ static void sq_draw_faders(void)
 /* Bottom card: the control just touched, else the state that is easy to forget. */
 static void sq_draw_card(void)
 {
-    char s[96] = "", *p = s;                 /* all of it together: 66 characters */
+    char s[128] = "", *p = s;                /* all of it together: 115 characters */
     if (!sq.toast_until) {
+        if (sq.store_full) p = sq_put(p, "NOT STORED: DELETE A PROJECT  ");
         if (sq.saving) p = sq_put(p, "SAVING  "); else if (sq.want_slot != SQ_NONE) p = sq_put(p, "SAVE AFTER STOP  ");
         if (sq.follow == 1) p = sq_put(p, "WAITING FOR CLOCK  ");
         if (seq_transposition()) { p = sq_put(p, "TRN "); p = sq_signed(p, seq_transposition()); p = sq_put(p, "  "); }

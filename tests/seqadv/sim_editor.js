@@ -202,6 +202,16 @@ function installerAnswers() {
   check(same(await readPattern(0, 0), richBytes), 'pattern write not completed within 3 s: undone');
   tapButton(FX); render(0.1);
   check(same(await readPattern(0, 0), richBytes), 'and FX does not bring the half back');
+  // The panel is used while a pattern arrives: the player wins, nothing is mixed.
+  raw(CMD.WRITE, first); c.sim_smk37(0, FX, 100); c.sim_smk37(0, FX, 0); render(0.1);
+  check(raw(CMD.WRITE, second)[0] === 4 && same(await readPattern(0, 0), richBytes), 'FX during a write: old pattern back, the rest refused');
+  raw(CMD.WRITE, first); tapButton(15); c.sim_smk37(3, 1, 100); render(0.03); c.sim_smk37(3, 1, 0); render(0.1); tapButton(13); render(4);
+  { const now = SQ.decodePattern(await readPattern(0, 0)); check(now.notes.length === rich.notes.length + 1, `a step during a write: old pattern plus that step (${now.notes.length})`); }
+  tapButton(FX); render(0.1);
+  check(same(await readPattern(0, 0), richBytes), 'and FX undoes just the step');
+  tapButton(17); tapButton(PLAY); render(0.3);
+  check(raw(CMD.WRITE, writeData(2, 5, 3, other.length, 0, other.slice(0, 501)))[0] === 2, 'no pattern write during a take');
+  tapButton(PLAY); tapButton(17); render(0.2);
   raw(CMD.WRITE, first);
   check(raw(CMD.WRITE, writeData(2, 0, 0, other.length, 1002, other.slice(1002, 1503)))[0] === 4 && same(await readPattern(0, 0), richBytes),
     'skipped part: sequence error, previous content');

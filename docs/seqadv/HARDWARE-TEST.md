@@ -20,4 +20,5 @@ and samples in the unit.
 | 10 | T-8 on track 3: lowest keys | Bass drum on the lowest key, names on screen match the sounds |
 | 11 | P-6 on track 5, PATCH | Pad labels A1, A2 ... match the P-6 samples |
 | 12 | Editor in Chrome: Connect, change a label, Send | Label changes, the sequence is still there |
-| 13 | M-Harbour: download mode | Still works |
+| 13 | Editor, Sequences: draw 30 notes or more, Send, Reload from SMK | The same notes come back (long messages are only tested in the simulator) |
+| 14 | M-Harbour: download mode | Still works |

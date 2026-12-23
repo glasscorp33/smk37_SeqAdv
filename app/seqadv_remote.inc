@@ -118,6 +118,16 @@ static void rm_abort(void)
     rm_end();
 }
 
+/* The player touched the panel while a pattern is arriving: the player wins.
+ * The old pattern comes back first, so the edit and its undo stand on it; the
+ * page gets a sequence error for the rest and says so. */
+static void sq_editor_yield(void)
+{
+    if (rm.kind != RM_WRITE || rm.object != RM_PATTERN || !rm.started) return;
+    rm_abort();
+    rm.work = 0; rm.at = 0;
+}
+
 /* ---- Instrument ---- */
 static void rm_instrument_read(unsigned t)
 {
@@ -263,7 +273,7 @@ static unsigned rm_pattern_begin(const uint8_t *data, unsigned bytes)
     unsigned length = data[0], rate = data[1], count = data[2] | data[3] << 8;
     if (!length || length > SEQ_STEPS || !rm_rate_ok(rate) || count > RM_PATTERN_EVENTS || count > SEQ_EVENTS ||
         rm.total != RM_PATTERN_HEAD + (uint32_t)count * RM_EVENT) return RM_INVALID;
-    if (sq.rec && seq_running() && seq_current(rm.a) == rm.b) return RM_BUSY;   /* being recorded into */
+    if (sq.rec && sq_playing()) return RM_BUSY;     /* the take owns the undo store */
     rm.old_count = seq_pattern(rm.a, rm.b)->count;
     /* Room for the new content and for the old one as undo copy. */
     if (seq_free_events() + seq_undo_events() < (count > rm.old_count ? count : rm.old_count) + 1U) return RM_NO_ROOM;
@@ -284,7 +294,7 @@ static unsigned rm_pattern_begin(const uint8_t *data, unsigned bytes)
  * sq_save_poll runs the slices. RM_PENDING until it is there. */
 static unsigned rm_backup(void)
 {
-    if (sq_playing()) return RM_BUSY;
+    if (sq_playing() || sq.follow) return RM_BUSY;
     if (sq.saving || sq.want_slot != SQ_NONE) return seqadv_clock.running ? RM_BUSY : RM_PENDING;
     if (rm.backup) {
         rm.backup = 0;

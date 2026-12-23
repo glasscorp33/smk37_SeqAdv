@@ -68,7 +68,8 @@ K4 left: delete. K5: loop. K6 right: song on. (Also: hold SEQ, K3.)
 Your work is stored by itself a few seconds after you stop and stop touching the panel,
 and is there again at power-on. SHIFT + SEQ REC keeps it as a project; hold GLOBE to
 open one of 15. If your current work is not in a project yet, the screen says NOT SAVED:
-press the pad again to open anyway. Nothing is ever written while the sequencer plays.
+press the pad again to open anyway. To delete a project: hold GLOBE,
+choose it with K2, tap its pad. Nothing is ever written while the sequencer plays.
 
 **The first save overwrites M-VAVE's own projects and samples** in the unit's memory.
 Your full backup made with M-Harbour brings them back if you return to that firmware.

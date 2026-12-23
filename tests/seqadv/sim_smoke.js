@@ -306,6 +306,31 @@ test('song steps aside for a sequence', () => {
   press(B.SEQ); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 1)); tap(KEY, 14); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 0)); press(B.GLOBE); turn(0, 60); turn(1, 1); tap(PAD, 0); turn(5, 1); press(B.GLOBE); hold(B.SEQ, () => tap(PAD, 1)); const l = press(B.PLAY).concat(run(1.9)); check(ons(l, 1).map(m => m.a).join() === '62', `plays the chosen one (${ons(l, 1).map(m => m.a)})`);
 });
 test('P-6 names', () => { tap(PAD, 4); press(B.PATCH); check(pad(8).startsWith('A1') && pad(14).startsWith('B1'), `${pad(8)} ${pad(14)}`); });
+// ---- Second review ----
+test('one automatic save per change', () => {
+  run(5); press(B.SEQ); tap(PAD, 0); run(10); const f = flash(), v = new DataView(f.buffer, f.byteOffset); const seen = new Set();
+  for (let at = 0; at < 0x83000; at += 4096) if (f[at] === 0x53 && f[at + 1] === 0x51) seen.add(Buffer.from(f.slice(at, at + 24)).toString('hex').slice(0, 24)); check(seen.size <= 2, `sectors with different heads: ${seen.size}`);
+  const image = Buffer.from(f); run(20); check(!Buffer.compare(image, Buffer.from(flash())), 'and nothing more while nothing changes');
+});
+test('an open that was overtaken is forgotten', () => {
+  press(B.SEQ); tap(PAD, 0); save(); run(3); hold(B.GLOBE, () => tap(PAD, 0)); press(B.PLAY); tap(PAD, 4); tap(PAD, 8); run(1); press(B.PLAY); run(8); check(has(0, 4, 8), 'newer work stays: ' + grid());
+});
+test('a save that fails does not let the open go on', () => {
+  press(B.SEQ); tap(PAD, 0); save(); run(3); tap(PAD, 3); hold(B.REPEAT, () => 0);
+  const f = flash(); check(f.length === 536576, 'flash'); hold(B.GLOBE, () => { tap(PAD, 1); tap(PAD, 0); }); run(6); check(has(0) || has(0, 3), 'project 1 or the work: ' + grid()); hold(B.GLOBE, () => tap(PAD, 1)); hold(B.GLOBE, () => tap(PAD, 1)); run(4); check(has(0, 3), 'the save came first: ' + grid());
+});
+test('delete a project', () => {
+  press(B.SEQ); tap(PAD, 0); save(); run(3); hold(B.GLOBE, () => { turn(1, 1); tap(PAD, 3); tap(PAD, 0); }); run(1); tap(PAD, 2); hold(B.GLOBE, () => { run(0.3); check(pad(0) === '1*', 'slot 1 is current'); }); hold(B.GLOBE, () => { tap(PAD, 1); }); run(3); check(has(0, 2), 'empty slots only save: ' + grid());
+  hold(B.GLOBE, () => { run(0.3); check(pad(1) === '2*' && pad(0) === '1', `project 1 is gone (${pad(0)} ${pad(1)})`); });
+});
+test('SHIFT and GLOBE in either order', () => {
+  press(B.SEQ); tap(PAD, 0); hold(B.SHIFT, () => hold(B.GLOBE, () => tap(PAD, 3))); run(3); hold(B.GLOBE, () => { run(0.3); check(pad(3) === '4*', 'saved in 4: ' + pad(3)); }); hold(B.SHIFT, () => press(B.GLOBE)); check(lit(B.GLOBE), 'tap: diagnostics'); press(B.GLOBE);
+});
+for (const bpm of [30, 45, 60, 100, 200]) test('external clock from a standstill at ' + bpm, () => {
+  press(B.SEQ); for (let i = 0; i < 16; ++i) tap(PAD, i); press(B.GLOBE); turn(0, 15); turn(1, 1); press(B.GLOBE); send(0xfa); const t0 = now, p = 60 / bpm / 24, l = []; let n = 0;
+  while (now < t0 + 4 * 60 / bpm) { while (n * p <= now - t0) { send(0xf8); ++n; } l.push(...run(128 / 44100)); }
+  const t = ons(l, 1).map(m => m.t - t0), worst = Math.max(...t.map((x, i) => Math.abs(x - i * 15 / bpm))); check(t.length >= 16 && t.length <= 17 && worst < 0.012, `${t.length} steps, worst ${(worst * 1000).toFixed(1)} ms`);
+});
 section = 'installer'; boot(); c.sim_seqadv_sound(3);
 { const render = run;
 // Installer sample check (app/transfer.c): the page's project-library
