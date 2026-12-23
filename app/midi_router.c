@@ -7,8 +7,9 @@
  * app/seqadv_ui.inc). The stock engine's notes and its MIDI clock, which M1
  * silenced only while SeqAdv was active, are now silent permanently.
  *
- * Incoming short messages (notes, clock, transport) are ignored, so a host
- * cannot start the stock transport or play the internal instrument.
+ * Incoming clock and transport (F8, FA, FB, FC) go to SeqAdv's follower
+ * (seqadv_ui.inc, menu CLOCK IN); all other short messages are ignored, so a
+ * host cannot start the stock transport or play the internal instrument.
  * Application SysEx is in transfer.c; firmware update and download-mode
  * messages never reach either file (see transfer.c).
  *
@@ -29,5 +30,9 @@ FM1_AUDIO_CODE void groove_midi_arp_note(unsigned track, unsigned note, unsigned
 FM1_AUDIO_CODE void groove_midi_track_reset(unsigned track) { (void)track; }
 FM1_AUDIO_CODE void groove_midi_transport(unsigned owner, uint8_t status) { (void)owner; (void)status; }
 FM1_AUDIO_CODE void groove_midi_clock(unsigned owner, unsigned tempo) { (void)owner; (void)tempo; }
+void seqadv_clock_in(unsigned source, unsigned status);
 void fm1_app_midi_received(unsigned source, const uint8_t *message, size_t bytes)
-{ (void)source; (void)message; (void)bytes; }
+{
+    if (message && bytes == 1 && (message[0] == 0xf8 || message[0] == 0xfa || message[0] == 0xfb || message[0] == 0xfc))
+        seqadv_clock_in(source, message[0]);
+}

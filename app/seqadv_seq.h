@@ -1,89 +1,231 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
-/* SeqAdv sequencer engine: 16 tracks of 1..128 steps at 96 PPQN.
+/* SeqAdv sequencer engine (v2): 16 sequences x 16 tracks of 1..128 steps at
+ * 96 PPQN, kept as events in one shared pool.
  * Pure C without hardware or SDK headers, so it also runs in host tests.
  * The caller supplies the time base (one seq_tick per 96 PPQN tick) and the
- * output (emit). Control task only on the device. */
+ * outputs (struct seq_out). Control task only on the device: no locking, no
+ * allocation, no I/O, bounded work per tick.
+ *
+ * Vocabulary: a PATTERN is one track of one sequence (tr, sq). */
 #ifndef SEQADV_SEQ_H
 #define SEQADV_SEQ_H
 #include <stdint.h>
 
-enum { SEQ_STEPS = 128, SEQ_NOTES = 4, SEQ_TRACKS = 16, SEQ_NAME = 12 };
-enum { SEQ_PPQN = 96, SEQ_STEP_TICKS = 24, SEQ_GATE_MAX = 96, SEQ_BAR_TICKS = 4 * SEQ_PPQN };
-/* Sounding notes, per track. A gate longer than a step can overlap up to 16
- * notes; when a track's table is full the note closest to its end is
- * released early, so every note-on still gets exactly one note-off. At most
- * one engine note sounds per (channel, note) across all tracks: a note that
- * starts again on the same channel, from any track, ends the old one first. */
-enum { SEQ_VOICES = SEQ_NOTES * 2 };
-enum { SEQ_PORT_DIN = 1, SEQ_PORT_USB = 2, SEQ_PORTS_ALL = 3 };
-enum { SEQ_DEFAULT_GATE = 12, SEQ_DEFAULT_VELOCITY = 100, SEQ_DEFAULT_LENGTH = 16 };
-enum { SEQ_FLAG_MUTED = 1, SEQ_FLAG_DRUM = 2 };
-/* Mute quantise: when a requested mute or unmute takes effect while playing. */
-enum { SEQ_MUTE_INSTANT, SEQ_MUTE_STEP, SEQ_MUTE_BEAT, SEQ_MUTE_BAR, SEQ_MUTE_MODES };
-/* Swing settings 0..5 = 50, 54, 58, 62, 66, 75 %. */
-enum { SEQ_SWINGS = 6 };
+enum { SEQ_TRACKS = 16, SEQ_SEQUENCES = 16, SEQ_STEPS = 128, SEQ_EVENTS = 12288, SEQ_NAME = 12,
+       SEQ_CHAIN = 16, SEQ_SONG = 64, SEQ_SLOTS = 40 };
+enum { SEQ_PPQN = 96, SEQ_STEP_TICKS = 24, SEQ_BAR_TICKS = 384 };
+enum { SEQ_PORT_DIN = 1, SEQ_PORT_USB = 2, SEQ_PORT_BLE = 4, SEQ_PORTS_ALL = 7 };
+enum { SEQ_SCENES = 16, SEQ_STEP_NOTES = 16, SEQ_STEP_LOCKS = 64 };    /* per step; bounds the work of a tick */
+enum { SEQ_NIL = 0xffff };              /* no event */
+enum { SEQ_VOICES = 96 };               /* sounding or repeating notes, all tracks together */
 
-struct seq_step  { uint8_t note[SEQ_NOTES]; uint8_t count; uint8_t velocity; uint8_t gate; };
-                   /* count 0 = empty step; gate in ticks 1..96 (24 = one 1/16) */
+/* ---- Events ---- (8 bytes; 98 KB for the pool)
+ * note < 128: a note. note >= 128: a control lock, slot = note - 128:
+ *   slot 0..31 knob (bank * 8 + knob), 32..35 fader, 36 pitch wheel,
+ *   37 mod wheel, 38..39 reserved. Its value 0..127 is in `velocity`.
+ * Locks with cond bit 0 set REVERT: at the first later step without a lock
+ * for that slot the control goes back to its base value (out.control with
+ * value -1). With bit 0 clear they HOLD (recorded movements).
+ * Lists are sorted by step; inside a step: locks before notes.
+ * Locks run on muted tracks too. A REVERT lock follows the swing of its step;
+ * no lock follows a note nudged early. Notes nudged ahead of step 0 sound on
+ * the downbeat when playback or a pattern has just started. */
+struct seq_event {
+    uint16_t next;
+    uint8_t step;           /* bits 0..6 step, bit 7 FRESH: just recorded, skip until it has been passed once */
+    uint8_t note;
+    uint8_t velocity;       /* notes 1..127; locks: value 0..127 */
+    uint8_t gate;           /* coded length, seq_gate_ticks() */
+    uint8_t timing;         /* bits 0..5: nudge + 32 (ticks -24..+23), bits 6..7: ratchet - 1 (1..4 hits).
+                             * For locks the whole byte is the tick offset 0..95 (below the rate) */
+    uint8_t cond;           /* notes: SEQ_COND_*, locks: bit 0 REVERT */
+};
+/* Gate code: 0..96 = ticks (0 is played as 1), 97..255 = 96 + (code - 96) * 12 ticks (up to 2004, over 5 bars). */
+unsigned seq_gate_ticks(unsigned code);
+unsigned seq_gate_code(unsigned ticks);     /* nearest code, 1..255 */
+
+/* Trig condition of a note. 0..100: chance in percent (100 = always).
+ * Then named conditions in this order (used by the UI as one list): */
+enum { SEQ_COND_ALWAYS = 100, SEQ_COND_FILL = 101, SEQ_COND_NOT_FILL, SEQ_COND_FIRST, SEQ_COND_NOT_FIRST,
+       SEQ_COND_PRE, SEQ_COND_NOT_PRE,          /* result of the last conditional note played on this track */
+       SEQ_COND_1_2, SEQ_COND_2_2, SEQ_COND_1_3, SEQ_COND_2_3, SEQ_COND_3_3,
+       SEQ_COND_1_4, SEQ_COND_2_4, SEQ_COND_3_4, SEQ_COND_4_4, SEQ_COND_1_8, SEQ_COND_8_8, SEQ_COND_LAST = SEQ_COND_8_8 };
+
+struct seq_pattern { uint16_t head, count; uint8_t length, rate; };    /* length 1..128; rate = ticks per step */
+
 struct seq_track {
-    struct seq_step step[SEQ_STEPS];
-    uint8_t length;         /* 1..128 */
     uint8_t channel;        /* 0..15 */
-    uint8_t ports;          /* bit 0 DIN, bit 1 USB */
-    uint8_t rate;           /* ticks per step: 96 64 48 32 24 16 12 8 */
+    uint8_t ports;          /* SEQ_PORT_* */
     uint8_t flags;          /* SEQ_FLAG_* */
-    uint8_t colour;         /* 0..15, index into the UI's colour table */
-    uint8_t pad_base;       /* first note of the pads when playing a drum track */
+    uint8_t colour;         /* 0..15 */
+    uint8_t pad_base;       /* drum: note of lane 0 */
+    uint8_t arp;            /* used by the UI only, saved with the track */
+    uint16_t lane_mutes;    /* drum: bit n mutes note pad_base + n */
     char name[SEQ_NAME + 1];
 };
+enum { SEQ_FLAG_MUTED = 1, SEQ_FLAG_DRUM = 2, SEQ_FLAG_NO_TRANSPOSE = 4 };
 
-/* Output: one complete MIDI message for the given port mask. */
-typedef void (*seq_emit_fn)(unsigned ports, const uint8_t *bytes, unsigned n);
+/* ---- Outputs ---- */
+struct seq_out {
+    void (*midi)(unsigned ports, const uint8_t *bytes, unsigned n);     /* one complete message */
+    /* A control lock is due: value 0..127, or -1 = back to the base value. */
+    void (*control)(unsigned track, unsigned slot, int value);
+};
+void seq_set_out(const struct seq_out *out);    /* kept by reference; must be set before anything else */
+/* The callbacks must not call back into the engine's transport or editing functions. */
+void seq_seed(uint32_t seed);           /* random source of the chance conditions (0 = default seed) */
 
-void seq_init(void);                    /* the default 16-track setup (design doc) */
-void seq_start(seq_emit_fn emit);       /* 0xFA; the next tick is tick 0, every track at step 0 */
-void seq_stop(seq_emit_fn emit);        /* releases every sounding note, 0xFC, back to step 0 */
-void seq_tick(seq_emit_fn emit);        /* mutes due, offs, clock (every 4th tick), step ons */
+/* ---- Transport and time ---- */
+void seq_init(void);                    /* empty project with the default 16-track setup */
+void seq_start(void);                   /* releases, 0xFA; the next seq_tick is tick 0 */
+void seq_stop(void);                    /* releases every engine note, 0xFC, back to step 0; queued mutes and changes apply now */
+void seq_tick(void);                    /* order: queued mutes / sequence changes due, note-offs, 0xF8 every 4th tick, locks, note-ons */
 int seq_running(void);
-uint32_t seq_ticks(void);               /* ticks since start (0 when stopped) */
-unsigned seq_position(unsigned track);  /* step under the track's playhead */
-unsigned seq_sounding(void);            /* notes currently held by the engine */
-unsigned seq_track_sounding(unsigned track);
+uint32_t seq_ticks(void);               /* ticks since start; 0 when stopped */
+unsigned seq_position(unsigned tr);     /* step under the playhead */
+unsigned seq_position_tick(unsigned tr);/* tick inside that step */
+unsigned seq_loops(unsigned tr);        /* completed passes of the current pattern since it started */
+unsigned seq_sounding(void);
+unsigned seq_track_sounding(unsigned tr);
+void seq_release_track(unsigned tr);
+uint32_t seq_revision(void);            /* changes with every edit of saved data (dirty flag for storage) */
 
-const struct seq_track *seq_track(unsigned track);
-const struct seq_step *seq_step(unsigned track, unsigned step);
-/* Step editing. Notes are 0..127, duplicates are dropped, at most SEQ_NOTES.
- * count 0 clears the step. Returns 0 on success, -1 for invalid input. */
-int seq_step_set(unsigned track, unsigned step, const uint8_t *notes, unsigned count, unsigned velocity, unsigned gate);
-int seq_step_add_note(unsigned track, unsigned step, unsigned note); /* -1 when full or invalid */
-void seq_step_clear(unsigned track, unsigned step);
-void seq_step_velocity(unsigned track, unsigned step, unsigned velocity); /* clamped 1..127 */
-void seq_step_gate(unsigned track, unsigned step, unsigned gate);         /* clamped 1..96 */
-void seq_set_length(unsigned track, unsigned length);                     /* clamped 1..128 */
-void seq_set_channel(unsigned track, unsigned channel);                   /* 0..15; sounding notes end on the old one */
-void seq_set_ports(unsigned track, unsigned ports);
-int seq_set_rate(unsigned track, unsigned ticks);   /* one of the rates above; -1 otherwise */
-void seq_set_drum(unsigned track, int drum);
-void seq_set_name(unsigned track, const char *name);
+/* ---- Which sequence plays ----
+ * LINKED: one sequence for all tracks. FREE: each track has its own. */
+enum { SEQ_CHANGE_NOW, SEQ_CHANGE_BAR, SEQ_CHANGE_END, SEQ_CHANGE_MODES };
+void seq_set_free(int free);  int seq_free(void);
+void seq_set_change(unsigned mode);  unsigned seq_change(void);
+/* Select a sequence: at once when stopped, else at the next boundary
+ * (NOW: next 1/16 step, new pattern continues at the same place in the bar;
+ * BAR: next bar line; END: when the longest playing pattern of the sequence
+ * (LINKED) or this track's pattern (FREE) ends). BAR and END restart the
+ * pattern at step 0. LINKED ignores tr. Cancels a chain. Asking for the
+ * current one cancels a queued change. While a song plays, seq_select and
+ * seq_chain switch song mode off. */
+void seq_select(unsigned tr, unsigned sq);
+unsigned seq_current(unsigned tr);
+int seq_queued(unsigned tr);            /* queued sequence or -1 */
+/* Chain: play first..last (either direction) in a loop, each one until its
+ * end. LINKED: one global chain; FREE: per track. */
+void seq_chain(unsigned tr, unsigned first, unsigned last);
+int seq_chained(unsigned tr, unsigned *first, unsigned *last);
+/* Song: entries of (scene, repeats). LINKED: scene n = sequence n for every
+ * track. FREE: scene n = the sequence choice stored by seq_scene_store. */
+struct seq_song_entry { uint8_t scene, repeats; };      /* repeats 1..99 */
+void seq_scene_store(unsigned scene);   /* FREE: remember what every track plays now */
+unsigned seq_scene_get(unsigned scene, unsigned tr);
+void seq_scene_set(unsigned scene, unsigned tr, unsigned sq);
+unsigned seq_song_length(void);
+const struct seq_song_entry *seq_song_entry(unsigned i);
+int seq_song_insert(unsigned i, unsigned scene, unsigned repeats);  /* -1 when full */
+void seq_song_remove(unsigned i);
+void seq_song_change(unsigned i, unsigned scene, unsigned repeats);
+void seq_song_mode(int on);  int seq_song_on(void);     /* on: start plays the song from song_position; stops at its end unless looped */
+void seq_song_loop(int on);  int seq_song_looped(void);
+unsigned seq_song_position(void);  void seq_song_seek(unsigned i);
+/* An entry lasts `repeats` passes of the longest pattern of its scene (patterns without events do not count; an empty scene lasts one bar). */
 
-/* Mute or unmute a track. Applied at once (note-offs for its sounding notes
- * right away) when stopped or with SEQ_MUTE_INSTANT; otherwise queued to the
- * next step / beat / bar of the global grid. Asking for the current state
- * cancels a queued change. */
-void seq_mute(seq_emit_fn emit, unsigned track, int muted);
-int seq_muted(unsigned track);
-int seq_mute_pending(unsigned track);   /* a queued change is waiting */
-void seq_set_mute_quantise(unsigned mode);
-unsigned seq_mute_quantise(void);
+/* ---- Tracks ---- */
+const struct seq_track *seq_track(unsigned tr);
+void seq_set_channel(unsigned tr, unsigned channel);    /* sounding notes end on the old channel */
+void seq_set_ports(unsigned tr, unsigned ports);        /* releases first */
+void seq_set_drum(unsigned tr, int drum);
+void seq_set_transposed(unsigned tr, int follows);
+void seq_set_name(unsigned tr, const char *name);
+void seq_set_colour(unsigned tr, unsigned colour);
+void seq_set_pad_base(unsigned tr, unsigned note);
+void seq_set_arp(unsigned tr, unsigned value);
+enum { SEQ_MUTE_INSTANT, SEQ_MUTE_STEP, SEQ_MUTE_BEAT, SEQ_MUTE_BAR, SEQ_MUTE_MODES };
+void seq_mute(unsigned tr, int muted);  int seq_muted(unsigned tr);  int seq_mute_pending(unsigned tr);
+void seq_set_mute_quantise(unsigned mode);  unsigned seq_mute_quantise(void);
+void seq_lane_mute(unsigned tr, unsigned lane, int muted);  int seq_lane_muted(unsigned tr, unsigned lane);  /* at once */
+void seq_transpose(int semitones);  int seq_transposition(void);    /* -36..36, note-ons from now on; out of range notes move by octaves */
+void seq_fill(int on);  int seq_filling(void);
+/* Beat repeat: while on, every track loops the last `sixteenths` (1..16) x 24
+ * ticks before the moment it was switched on; the real positions run on, so
+ * switching it off lands where the music would have been. 0 = off. */
+void seq_beat_repeat(unsigned sixteenths);  unsigned seq_beat_repeating(void);
 
-/* Swing: odd steps of 1/16 tracks start late by 0/2/4/6/8/12 ticks (1/8
- * tracks: twice that). Triplet, 1/4 and 1/32 tracks are not swung. */
-void seq_set_swing(unsigned setting);   /* clamped 0..SEQ_SWINGS-1 */
-unsigned seq_swing(void);
-unsigned seq_swing_percent(unsigned setting);
-unsigned seq_swing_offset(unsigned track, unsigned step);   /* ticks */
+/* ---- Groove and clock ---- */
+enum { SEQ_SWINGS = 6 };                /* 50 54 58 62 66 75 % : 0 2 4 6 8 12 ticks on odd 1/16 (1/8 tracks: twice that; other rates none) */
+void seq_set_swing(unsigned setting);  unsigned seq_swing(void);  unsigned seq_swing_percent(unsigned setting);
+void seq_set_clock_ports(unsigned ports);  unsigned seq_clock_ports(void);
 
-/* Ports that get MIDI clock, Start and Stop (default both). */
-void seq_set_clock_ports(unsigned ports);
-unsigned seq_clock_ports(void);
+/* ---- Patterns and editing ---- */
+const struct seq_pattern *seq_pattern(unsigned tr, unsigned sq);
+void seq_set_length(unsigned tr, unsigned sq, unsigned length);
+int seq_set_rate(unsigned tr, unsigned sq, unsigned ticks);     /* 96 64 48 32 24 16 12 8; else -1 */
+const struct seq_event *seq_event(unsigned id);                 /* NULL for SEQ_NIL */
+unsigned seq_first(unsigned tr, unsigned sq);                   /* first event of the pattern */
+unsigned seq_step_first(unsigned tr, unsigned sq, unsigned step);   /* first event (lock or note) at a step */
+unsigned seq_step_next(unsigned id);                            /* next event of the same step, or SEQ_NIL */
+unsigned seq_step_notes(unsigned tr, unsigned sq, unsigned step);   /* number of notes */
+unsigned seq_step_locks(unsigned tr, unsigned sq, unsigned step);
+unsigned seq_find(unsigned tr, unsigned sq, unsigned step, unsigned note);
+unsigned seq_free_events(void);
+/* Add or replace a note (same step and note; a replaced note gets nudge 0,
+ * one hit, ALWAYS). At most 16 notes per step;
+ * returns its id or SEQ_NIL when full or invalid. */
+unsigned seq_note_add(unsigned tr, unsigned sq, unsigned step, unsigned note, unsigned velocity, unsigned gate_ticks);
+void seq_note_change(unsigned tr, unsigned sq, unsigned id, int velocity, int gate_ticks, int nudge, int ratchet, int cond);
+                                        /* -1000 leaves a value as it is; others are clamped */
+int seq_event_nudge(unsigned id);  unsigned seq_event_ratchet(unsigned id);
+unsigned seq_lock_set(unsigned tr, unsigned sq, unsigned step, unsigned slot, unsigned value, unsigned offset, int revert);
+                                        /* one lock per (step, slot, offset); a REVERT lock replaces all others of that slot in the step;
+                                         * at most SEQ_STEP_LOCKS per step. seq_event_nudge of a lock is its offset. */
+int seq_lock_get(unsigned tr, unsigned sq, unsigned step, unsigned slot);   /* value of the first one, or -1 */
+void seq_remove(unsigned tr, unsigned sq, unsigned id);
+void seq_step_clear(unsigned tr, unsigned sq, unsigned step);
+void seq_lane_clear(unsigned tr, unsigned sq, unsigned note);
+void seq_lock_clear(unsigned tr, unsigned sq, unsigned slot);   /* all steps */
+void seq_pattern_clear(unsigned tr, unsigned sq);               /* events only; length and rate stay */
+int seq_pattern_copy(unsigned tr, unsigned sq, unsigned to_tr, unsigned to_sq);     /* -1 when the pool is full (target unchanged) */
+int seq_sequence_copy(unsigned sq, unsigned to_sq);             /* all tracks, all or nothing */
+void seq_sequence_clear(unsigned sq);
+int seq_pattern_double(unsigned tr, unsigned sq);               /* length x2 with the content repeated; -1 when over 128 or full */
+/* Which steps hold something: bit mask by step; note = -1 any note (locks do not count), 0..127 that note. */
+void seq_used(unsigned tr, unsigned sq, int note, uint32_t mask[4]);
+
+/* Undo: one level, one pattern or one whole sequence. Call seq_undo_mark
+ * before an edit gesture (tr = SEQ_TRACKS: every track of sq). seq_undo swaps the
+ * stored and the current content, so calling it again is redo. Marking may
+ * fail when the pool is short (-1): the edit still goes on, undo is then
+ * empty. The stored copy uses pool events and is dropped when the pool runs out. */
+int seq_undo_mark(unsigned tr, unsigned sq);
+int seq_undo(void);                     /* 0 done, -1 nothing stored */
+int seq_can_undo(void);
+unsigned seq_undo_events(void);         /* pool events held by the stored copy */
+
+/* ---- Recording ---- (only while running)
+ * A note played live on a track is stored in its current pattern, as given: pass it
+ * without the transposition, which playback adds. Times beyond the nudge range
+ * (rates 64 and 96) move to the nearest one a step can hold.
+ * grid in ticks (0 = as played, else 8 12 16 24 32 48), strength 0..100 % pulls it to the
+ * swung grid; the rest is kept as nudge. A note moved ahead of the playhead gets FRESH so it
+ * is not heard twice. Release sets the length. */
+void seq_set_record_grid(unsigned ticks, unsigned strength);
+unsigned seq_record_grid(void);  unsigned seq_record_strength(void);
+unsigned seq_record_on(unsigned tr, unsigned note, unsigned velocity);  /* event id or SEQ_NIL */
+void seq_record_off(unsigned tr, unsigned note);
+/* Controls: at most one HOLD lock per 6 ticks and slot; repeated equal values are dropped. During a
+ * continuous movement older locks of the slot that the playhead passes are removed (seq_record_control_end
+ * ends the movement; it also ends by itself after 1 beat without a new value). */
+void seq_record_control(unsigned tr, unsigned slot, unsigned value);
+void seq_record_control_end(unsigned tr, unsigned slot);
+/* Erase while playing: while set, notes (note = -1: every note) of the track's
+ * current pattern are removed as the playhead reaches them. */
+void seq_erase(unsigned tr, int note, int on);
+
+/* ---- Whole project ---- used by storage and the editor protocol.
+ * Byte stream, little endian, versioned, no padding, independent of the
+ * pool layout. Sequential: seq_save_begin then seq_save_read until it returns 0;
+ * the engine must not be edited in between (revision is checked: -1).
+ * Loading replaces everything (stop first); it validates every field, and on
+ * any error the project is left as seq_init makes it and -1 is returned. */
+uint32_t seq_save_size(void);
+void seq_save_begin(void);
+int seq_save_read(uint8_t *data, unsigned room);
+void seq_load_begin(void);
+int seq_load_write(const uint8_t *data, unsigned bytes);        /* 0 or -1 */
+int seq_load_end(void);                 /* 0, or -1 (incomplete or invalid) */
 #endif

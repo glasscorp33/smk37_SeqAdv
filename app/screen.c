@@ -238,3 +238,4 @@ void groove_screen_control(void)
 }
 
 #include "seqadv_ui.inc"
+#include "seqadv_screens.inc"

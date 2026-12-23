@@ -1,120 +1,203 @@
 // SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception
-// Headless smoke test of the browser simulator build (build/web/simulator.wasm):
-// it must boot straight into SeqAdv, play a pattern to MIDI out (the Web MIDI
-// queue of web/engine/seqadv_sim.c) and make sound with the simulator's
-// instrument; and the M2 controls must work: STEP mode, track select, mutes,
-// SHIFT + pad step selection, knob CCs, the menu, RESET, LEDs, pad labels.
+// Scenario test of the whole firmware UI in the browser simulator build: real
+// panel events in, MIDI, button lights and pad states out. One block per
+// section of docs/seqadv/M3-final-design.md.
 // usage: node tests/seqadv/sim_smoke.js build/web/simulator.wasm
 'use strict';
 const fs = require('fs');
-const c = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {}).exports;
-c._initialize();
-const BUTTON = 0, KEY = 1, PAD = 3, ENCODER = 4;
-const KNOB_BANK = 0, OCT_UP = 5, GLOBE = 10, PARA = 13, SEQ = 15, PLAY = 16, REC = 17;
-const LED = { PARA: 6, GLOBE: 7, PATCH: 8, SEQ: 11, PLAY: 12, REC: 13 };
+const module_ = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const BUTTON = 0, KEY = 1, PRESSURE = 2, PAD = 3, ENCODER = 4, PEDAL = 6, FADER = 7;
+const B = { SHIFT: 0, BANK: 1, LEFT: 2, RIGHT: 3, OCT_DOWN: 4, OCT_UP: 5, ARP: 6, REPEAT: 7, SCALE: 8, CHORD: 9, GLOBE: 10, PATCH: 12, PARA: 13, FX: 14, SEQ: 15, PLAY: 16, REC: 17 };
+let c, checks = 0, failures = 0, section = '', now = 0;
+const boot = () => { c = new WebAssembly.Instance(module_, {}).exports; c._initialize(); c.sim_boot(1); c.sim_seqadv_sound(2); now = 0; run(0.1); };
 const event = (kind, id, value) => { if (c.sim_smk37(kind, id, value)) throw Error(`sim_smk37(${kind},${id},${value}) failed`); };
-const tap = (kind, id, value = 100) => { event(kind, id, value); event(kind, id, 0); };
-const check = (ok, text) => { if (!ok) { console.error('FAIL ' + text); process.exitCode = 1; } else console.log('ok   ' + text); };
-let peak = 0;
-// Render audio blocks (128 frames at 44.1 kHz) and collect SeqAdv's MIDI out.
-const render = (seconds) => {
-  const messages = [];
-  for (let block = 0; block < Math.round(seconds * 44100 / 128); ++block) {
-    const samples = new Float32Array(c.memory.buffer, c.sim_render(), 256);
-    for (const x of samples) peak = Math.max(peak, Math.abs(x));
-    for (let v; (v = c.sim_seqadv_out() >>> 0);) messages.push(v);
+const check = (ok, text) => { ++checks; if (!ok) { ++failures; console.error(`FAIL [${section}] ${text}`); process.exitCode = 1; } };
+const take = () => { const list = []; for (let v; (v = c.sim_seqadv_out() >>> 0);) list.push({ t: now, s: v & 255, a: v >> 8 & 255, b: v >> 16 & 255 }); return list; };
+const run = (seconds) => { const list = take(); for (let i = Math.round(seconds * 44100 / 128); i > 0; --i) { c.sim_render(); now += 128 / 44100; list.push(...take()); } return list; };
+const down = (kind, id, value = 100) => event(kind, id, value), up = (kind, id) => event(kind, id, 0);
+const tap = (kind, id, value = 100) => { down(kind, id, value); const l = run(0.03); up(kind, id); return l.concat(run(0.03)); };
+const press = (button) => tap(BUTTON, button, 1);
+const hold = (button, action) => { down(BUTTON, button, 1); const l = run(0.02); l.push(...(action() || [])); l.push(...run(0.02)); up(BUTTON, button); return l.concat(run(0.02)); };
+const turn = (knob, steps) => { event(ENCODER, knob, steps); return run(0.02); };
+const lit = (button) => c.sim_seqadv_leds() >>> button & 1;
+const pad = (i) => { const m = new Uint8Array(c.memory.buffer, c.sim_smk37_pad_labels() + i * 8, 8); let s = ''; for (const x of m) { if (!x) break; s += String.fromCharCode(x); } return s; };
+const ons = (l, ch, note) => l.filter(m => m.s === (0x90 | ch - 1) && m.b && (note === undefined || m.a === note));
+const offs = (l, ch, note) => l.filter(m => (m.s === (0x80 | ch - 1) || (m.s === (0x90 | ch - 1) && !m.b)) && (note === undefined || m.a === note));
+const cc = (l, ch, n) => l.filter(m => m.s === (0xb0 | ch - 1) && m.a === n);
+const home = () => { if (!lit(B.PARA)) press(B.PARA); };
+const flash = () => new Uint8Array(c.memory.buffer, c.sim_flash(), 536576);
+const test = (name, f) => { section = name; boot(); f(); };
+
+test('start', () => {
+  check(c.sim_seqadv_state() & 4, 'SeqAdv is active from boot');
+  check(lit(B.PARA) && !lit(B.PLAY) && !lit(B.REC), 'home: PARA lit, not playing');
+  check(pad(0) === '1*' && pad(8) === '1+', `track pads: select above, mute below ("${pad(0)}" "${pad(8)}")`);
+});
+test('steps', () => {
+  press(B.SEQ);
+  check(lit(B.SEQ) && !lit(B.PARA), 'SEQ lit alone');
+  for (const p of [0, 4, 8, 12]) tap(PAD, p);
+  check(pad(0) === 'C4+' && pad(1) === '2', `a tap sets a step ("${pad(0)}" "${pad(1)}")`);
+  down(PAD, 1); run(0.5); up(PAD, 1);
+  check(pad(1) === '2', 'a long hold does not toggle');
+  down(BUTTON, B.PLAY, 1); let l = take(); up(BUTTON, B.PLAY); l = l.concat(run(1.999));
+  check(l[0] && l[0].s === 0xfa, 'Start first');
+  check(ons(l, 1, 60).length === 4, `4 notes in a bar (${ons(l, 1, 60).length})`);
+  const f8 = l.filter(m => m.s === 0xf8).length; check(f8 >= 95 && f8 <= 97, `clock 24 PPQN (${f8})`);
+  down(PAD, 2); run(0.05); tap(KEY, 7); tap(KEY, 14); up(PAD, 2);
+  check(/^G3/.test(pad(2)), 'hold step + keys: the step gets them');
+  l = run(2); check(ons(l, 1, 55).length === 1 && ons(l, 1, 62).length === 1, 'and plays them as a chord');
+  down(PAD, 0); run(0.05); turn(1, -40); up(PAD, 0);
+  l = run(2); check(ons(l, 1, 60).some(m => m.b === 60), 'hold step + K2: velocity');
+  check(pad(0).startsWith('C4'), 'editing did not toggle it');
+  hold(B.FX, () => tap(PAD, 2)); check(pad(2) === '3' || pad(2) === '3>', `FX + step clears it (${pad(2)})`);
+  press(B.FX); check(/^G3/.test(pad(2)), 'FX tap: undo');
+  l = press(B.PLAY); check(l.some(m => m.s === 0xfc), 'Stop');
+  l = run(0.5); check(!l.length, 'silent after stop');
+});
+test('modes', () => {
+  press(B.SEQ); press(B.PLAY); press(B.PARA); check(lit(B.PARA) && !lit(B.SEQ), 'PARA goes home from SEQ');
+  press(B.PATCH); check(lit(B.PATCH) && !lit(B.PARA), 'PATCH'); press(B.PARA); check(lit(B.PARA) && !lit(B.PATCH), 'PARA from PATCH');
+  hold(B.PARA, () => tap(PAD, 9)); home(); press(B.BANK); press(B.BANK); check(pad(1) === '10*', `hold PARA + pad 10 selects track 10 (${pad(1)})`);
+  press(B.PARA); check(lit(B.PARA), 'still home');
+});
+test('mutes', () => {
+  press(B.SEQ); for (const p of [0, 4, 8, 12]) tap(PAD, p); press(B.PARA); press(B.PLAY);
+  tap(PAD, 8); let l = run(1); check(!ons(l, 1).length && pad(8) === '1', 'pad 9 mutes track 1');
+  tap(PAD, 8); l = run(1); check(ons(l, 1).length >= 1, 'and unmutes');
+});
+test('recording', () => {
+  press(B.REC); check(lit(B.REC), 'REC lit'); down(BUTTON, B.PLAY, 1); let l = take(); up(BUTTON, B.PLAY);
+  l = l.concat(run(1.9)); check(!l.some(m => m.s === 0xfa), 'one bar count-in');
+  l = run(0.2); check(l.some(m => m.s === 0xfa), 'then Start');
+  run(0.42);                                    // beat 2 is at 0.6: play a little early
+  down(KEY, 12, 90); run(0.25); up(KEY, 12);
+  run(0.7); down(KEY, 16, 50); run(0.1); up(KEY, 16);
+  press(B.REC); run(2 - (now % 2));
+  l = run(2.0);
+  check(ons(l, 1, 60).length === 1 && ons(l, 1, 64).length === 1, `both notes play back (${ons(l, 1).length})`);
+  check(ons(l, 1, 60)[0] && ons(l, 1, 60)[0].b === 90, 'with their velocity');
+  const len = offs(l, 1, 60)[0] && offs(l, 1, 60)[0].t - ons(l, 1, 60)[0].t; check(len > 0.18 && len < 0.32, `and length (${len})`);
+  press(B.SEQ); check(pad(4).startsWith('C4'), `timing correct put it on step 5 (${[...Array(16)].map((_, i) => pad(i))})`);
+  press(B.FX); l = run(2); check(!ons(l, 1).length, 'one undo removes the take');
+  press(B.FX); l = run(2); check(ons(l, 1).length === 2, 'again: redo');
+  press(B.PARA); down(BUTTON, B.FX, 1); down(KEY, 12); run(2.1); up(KEY, 12); up(BUTTON, B.FX);
+  l = run(2); check(!ons(l, 1, 60).length && ons(l, 1, 64).length === 1, 'FX + key held erases only that note');
+});
+test('step recording', () => {
+  press(B.SEQ); press(B.REC); for (const k of [0, 4, 7]) tap(KEY, k); press(B.REC);
+  check(pad(0).startsWith('C3') && pad(1).startsWith('E3') && pad(2).startsWith('G3'), `REC while stopped: one step per key (${pad(0)},${pad(1)},${pad(2)})`);
+});
+test('controls', () => {
+  let l = turn(0, 5); check(cc(l, 1, 74).some(m => m.b === 69), 'K1 = CUTOFF CC 74');
+  press(B.SHIFT); l = turn(0, 1); check(cc(l, 1, 14).length === 1, 'KNOB BANK tap: next bank'); for (let i = 0; i < 3; ++i) press(B.SHIFT);
+  event(FADER, 0, 0); l = run(0.02); check(!l.length, 'fader start-up report sends nothing');
+  event(FADER, 0, 2); l = run(0.02); check(!l.length, 'pad crosstalk on a resting fader is ignored');
+  event(FADER, 0, 40); l = run(0.02); check(cc(l, 1, 11).some(m => m.b === 40), 'a moved fader sends');
+  tap(PAD, 2); l = turn(0, 3); check(!l.length, 'T-8: no controllers'); tap(PAD, 0);
+  l = hold(B.SHIFT, () => turn(0, 10)); press(B.PLAY); l = run(2); const n = l.filter(m => m.s === 0xf8).length; check(n > 101 && n < 107, `SHIFT + K1: tempo 130 (${n})`);
+});
+test('locks', () => {
+  press(B.SEQ); for (const p of [0, 4]) tap(PAD, p); press(B.SHIFT);      // knobs: bank 1
+  down(PAD, 4); run(0.05); turn(0, 30); up(PAD, 4); check(pad(4).startsWith('C4'), 'step kept');
+  press(B.PLAY); let l = run(2.1); const v = cc(l, 1, 74).map(m => m.b);
+  check(v.includes(94) && v.includes(64) && v.indexOf(94) < v.lastIndexOf(64), `hold step + knob: lock, then back (${v})`);
+  hold(B.FX, () => turn(0, 1)); run(0.1); l = run(2); check(!cc(l, 1, 74).length, 'FX + knob removes the locks');
+});
+test('recorded movement', () => {
+  press(B.REC); press(B.PLAY); run(2.3); for (let i = 0; i < 10; ++i) { turn(0, 2); run(0.03); } press(B.REC);
+  run(2); const l = run(2); check(cc(l, 1, 74).length >= 6, `knob movement plays back (${cc(l, 1, 74).length})`);
+});
+test('wheels', () => {
+  event(FADER, 4, 64); event(FADER, 5, 0); let l = run(0.02); check(!l.length, 'start-up reports send nothing');
+  event(FADER, 4, 127); l = run(0.02); check(l.some(m => m.s === 0xe0 && m.a === 127 && m.b === 127), 'pitch up: full bend');
+  tap(PAD, 1); event(FADER, 4, 64); l = run(0.02); check(l.some(m => m.s === 0xe0 && m.a === 0 && m.b === 64), 'returns to centre on the track it started on');
+  event(FADER, 5, 60); l = run(0.02); check(cc(l, 2, 1).some(m => m.b === 60), 'mod wheel: CC 1'); event(FADER, 5, 0); run(0.02);
+  tap(PAD, 0); press(B.REC); press(B.PLAY); run(2.4); for (const v of [80, 100, 120, 100, 64]) { event(FADER, 4, v); run(0.06); } press(B.REC);
+  run(2); l = run(2); check(l.filter(m => m.s === 0xe0).length >= 4 && l.some(m => m.s === 0xe0 && m.b === 64), `pitch wheel recorded, ends at centre (${l.filter(m => m.s === 0xe0).map(m => m.b)})`);
+  event(PEDAL, 0, 127); l = run(0.02); check(cc(l, 1, 64).some(m => m.b === 127), 'pedal: CC 64'); event(PEDAL, 0, 0); l = run(0.02); check(cc(l, 1, 64).some(m => m.b === 0), 'pedal up');
+});
+test('drums', () => {
+  tap(PAD, 2); press(B.PATCH); check(pad(8).startsWith('BD'), `bottom left = first sound (${pad(8)})`);
+  let l = tap(PAD, 8, 99); check(ons(l, 10, 36).length === 1 && offs(l, 10, 36).length === 1, 'pad plays it');
+  press(B.SEQ); tap(PAD, 0); tap(PAD, 8); press(B.PATCH); tap(PAD, 10); press(B.SEQ); check(pad(0) === '1', 'steps show the sound picked on the pads'); tap(PAD, 4);
+  press(B.PLAY); l = run(2); check(ons(l, 10, 36).length === 2 && ons(l, 10, 38).length === 1, 'two sounds, own steps');
+  hold(B.PATCH, () => tap(PAD, 8)); l = run(2); check(!ons(l, 10, 36).length && ons(l, 10, 38).length === 1, 'hold PATCH + pad mutes one sound');
+  press(B.PLAY); press(B.PARA); press(B.PATCH); press(B.PATCH); l = tap(PAD, 15); check(ons(l, 10, 38).some(m => m.b === 64), `PATCH again: 16 levels (${ons(l, 10).map(m => m.b)})`);
+});
+test('note repeat', () => {
+  tap(PAD, 2); press(B.PATCH); down(BUTTON, B.REPEAT, 1); run(0.02); down(PAD, 8, 100); let l = run(1); up(PAD, 8); up(BUTTON, B.REPEAT); run(0.1);
+  check(ons(l, 10, 36).length >= 8 && ons(l, 10, 36).length <= 9, `held: 1/16 repeats while stopped (${ons(l, 10, 36).length})`);
+  check(!lit(B.REPEAT), 'off again on release'); l = run(0.5); check(!l.length, 'and silent');
+  press(B.REPEAT); check(lit(B.REPEAT), 'tap: stays on'); press(B.REPEAT); check(!lit(B.REPEAT), 'tap: off');
+});
+test('arp scale chord', () => {
+  press(B.ARP); check(lit(B.ARP), 'ARP lit'); down(KEY, 0); down(KEY, 4); down(KEY, 7); let l = run(1); up(KEY, 0); up(KEY, 4); up(KEY, 7); l = l.concat(run(0.5));
+  const n = ons(l, 1).map(m => m.a); check(n.length >= 7 && n.slice(0, 4).join() === '48,52,55,48', `up: ${n}`); check(ons(l, 1).length === offs(l, 1).length, 'every note ends');
+  hold(B.ARP, () => tap(KEY, 1)); check(lit(B.ARP), 'hold does not switch it off'); down(KEY, 0); down(KEY, 7); l = run(0.6); up(KEY, 0); up(KEY, 7); run(0.3); check(ons(l, 1)[0] && ons(l, 1)[1].a !== undefined, 'DOWN by the printed key');
+  press(B.ARP); press(B.CHORD); l = tap(KEY, 0); check(ons(l, 1).map(m => m.a).join() === '48,52,55', `chord ${ons(l, 1).map(m => m.a)}`); press(B.CHORD);
+  hold(B.SCALE, () => tap(PAD, 2)); l = tap(KEY, 4); check(ons(l, 1)[0].a === 51, 'scale MIN: E becomes D#'); press(B.SCALE);
+});
+test('transpose', () => {
+  press(B.SEQ); tap(PAD, 0); press(B.PLAY); hold(B.SCALE, () => tap(KEY, 15)); let l = run(2); check(ons(l, 1, 63).length === 1, 'hold SCALE + key: +3'); check(!lit(B.SEQ) === false, 'mode kept');
+  hold(B.SCALE, () => tap(KEY, 12)); l = run(2); check(ons(l, 1, 60).length === 1, 'C4: back to 0');
+});
+test('sequences', () => {
+  press(B.SEQ); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 1)); check(pad(0) === '1', `sequence 2 is empty (${pad(0)})`); check(lit(B.SEQ), 'still in STEP');
+  tap(KEY, 14); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 0)); press(B.PLAY); run(0.5);
+  hold(B.SEQ, () => tap(PAD, 1)); let l = run(1); check(!ons(l, 1, 62).length, 'change waits for the end'); l = run(2); check(ons(l, 1, 62).length >= 1 && ons(l, 1, 60).length === 0, 'then sequence 2 plays');
+  press(B.PLAY); hold(B.SEQ, () => { down(PAD, 0); run(0.02); down(PAD, 1); run(0.02); up(PAD, 1); up(PAD, 0); });
+  press(B.PLAY); l = run(8); check(ons(l, 1, 60).length === 2 && ons(l, 1, 62).length === 2, `chain 1-2 (${ons(l, 1).map(m => m.a)})`);
+});
+test('saving', () => {
+  const before = flash().slice(0x44000, 0x46000), empty = Buffer.from(flash());
+  press(B.SEQ); tap(PAD, 3); hold(B.SHIFT, () => turn(0, 7)); press(B.PLAY); run(4);
+  press(B.PLAY); run(6); const image = flash().slice();
+  check(Buffer.compare(empty, Buffer.from(image)) !== 0, 'the work is stored by itself after stop');
+  check(Buffer.compare(Buffer.from(before), Buffer.from(image.slice(0x44000, 0x46000))) === 0, 'calibration area untouched');
+  hold(B.SHIFT, () => press(B.REC)); run(4); const saved = flash().slice(); check(!lit(B.REC), 'SHIFT + REC saves, does not record');
+  // power cycle with this flash
+  c = new WebAssembly.Instance(module_, {}).exports; c._initialize(); flash().set(saved); c.sim_boot(0); c.sim_seqadv_sound(2); now = 0; run(0.1);
+  press(B.SEQ); check(pad(3).startsWith('C4'), `the step is back after a restart (${pad(3)})`);
+  press(B.PLAY); let l = run(2); const n = l.filter(m => m.s === 0xf8).length; check(n > 98 && n < 105, `and the tempo 127 (${n})`); press(B.PLAY);
+  tap(PAD, 5); hold(B.GLOBE, () => tap(PAD, 0)); check(pad(3).startsWith('C4') && pad(5) === '6', `GLOBE + pad 1 opens project 1 (${pad(3)},${pad(5)})`);
+});
+test('no flash while playing', () => {
+  press(B.SEQ); press(B.PLAY); const image = Buffer.from(flash()); for (let i = 0; i < 8; ++i) { tap(PAD, i); run(1); } hold(B.SHIFT, () => press(B.REC)); run(4);
+  check(Buffer.compare(image, Buffer.from(flash())) === 0, 'nothing written during 12 s of playing, even when asked to save');
+  press(B.PLAY); run(5); check(Buffer.compare(image, Buffer.from(flash())) !== 0, 'written after stop');
+});
+test('external clock', () => {
+  press(B.SEQ); for (const p of [0, 4, 8, 12]) tap(PAD, p); press(B.GLOBE); turn(0, 15); turn(1, 1); press(B.GLOBE);
+  const send = (b) => { new Uint8Array(c.memory.buffer, c.sim_file(), 1)[0] = b; c.sim_midi(1); };
+  let l = press(B.PLAY).concat(run(1)); check(!l.some(m => m.s === 0xfa), 'PLAY waits for the clock'); press(B.PLAY);
+  l = []; send(0xfa); const period = 60 / 140 / 24; const t0 = now; let next = now;     // 140 BPM
+  while (now < t0 + 60 / 140 * 16) { if (now >= next) { send(0xf8); next += period; } l.push(...run(128 / 44100)); }
+  const t = ons(l, 1, 60).map(m => m.t - t0); check(t.length >= 15 && t.length <= 17, `follows: ${t.length} beats in 4 bars`);
+  const worst = Math.max(...t.map((x, i) => Math.abs(x - i * 60 / 140))); check(worst < 0.012, `on the beat (worst ${(worst * 1000).toFixed(1)} ms)`);
+  send(0xfc); l = run(0.5); check(!ons(l, 1).length && !lit(B.PLAY), 'stops with the clock');
+});
+test('song', () => {
+  press(B.SEQ); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 1)); tap(KEY, 14); tap(PAD, 0); hold(B.SEQ, () => tap(PAD, 0));
+  press(B.GLOBE); turn(0, 60); turn(1, 1); tap(PAD, 0); tap(PAD, 1); tap(PAD, 0); turn(5, 1); turn(0, -9); press(B.GLOBE);
+  const l = press(B.PLAY).concat(run(7)); check(ons(l, 1).map(m => m.a).join() === '60,62,60', `song 1 2 1 (${ons(l, 1).map(m => m.a)})`); check(!lit(B.PLAY), 'stops at its end');
+});
+test('stress', () => {
+  let seed = 7; const rnd = (n) => (seed = (seed * 1103515245 + 12345) >>> 0, (seed >>> 8) % n); const held = new Map(), sound = new Map(); let bad = 0;
+  const watch = (l) => { for (const m of l) { const k = (m.s & 15) << 8 | m.a, h = m.s & 0xf0; if (h === 0x90 && m.b) sound.set(k, 1); else if (h === 0x80 || h === 0x90) sound.delete(k); if ((m.s & 0x80) === 0 || m.a > 127 || m.b > 127) ++bad; } };
+  for (let i = 0; i < 12000; ++i) {
+    const kind = [BUTTON, KEY, PAD, PAD, ENCODER, FADER][rnd(6)], id = rnd({ [BUTTON]: 18, [KEY]: 37, [PAD]: 16, [ENCODER]: 8, [FADER]: 6 }[kind]), k = kind << 8 | id;
+    if (kind === ENCODER) event(kind, id, rnd(9) - 4 || 1); else if (kind === FADER) event(kind, id, rnd(128));
+    else if (held.has(k)) { event(kind, id, 0); held.delete(k); } else { event(kind, id, 1 + rnd(127)); held.set(k, [kind, id]); }
+    watch(run(rnd(20) / 1000));
   }
-  return messages;
-};
-const drain = () => { const list = []; for (let v; (v = c.sim_seqadv_out() >>> 0);) list.push(v); return list; };
-const leds = () => new Uint8Array(c.memory.buffer, c.sim_state(), 225).slice(168, 182);
-const padLabel = (pad) => { const b = new Uint8Array(c.memory.buffer, c.sim_smk37_pad_labels() + pad * 8, 8); let s = ''; for (const x of b) { if (!x) break; s += String.fromCharCode(x); } return s; };
-const ons = (list, channel) => list.filter(v => (v & 0xff) === (0x90 | channel) && ((v >> 16) & 0x7f));
-const pixels = () => new Uint16Array(c.memory.buffer, c.sim_pixels(), 240 * 240);
-
-c.sim_boot(1);
-check(c.sim_seqadv_state() & 4, 'SeqAdv is active from boot (no key combination)');
-c.sim_seqadv_sound(3);                                   // instrument on, Web MIDI queue on
-render(0.1);
-check(pixels().subarray(0, 22 * 240).some(v => v) && pixels().subarray(94 * 240, 130 * 240).some(v => v), 'TRACK screen drawn (header and knob cells)');
-check(leds()[LED.PARA] === 1 && !leds()[LED.SEQ] && !leds()[LED.PLAY], 'PARA LED lit on the TRACK screen, SEQ and PLAY off');
-check(padLabel(0) === 'T1*' && padLabel(8) === 'M1 ON', `TRACK pads: top row selects, bottom row mutes (labels "${padLabel(0)}", "${padLabel(8)}")`);
-
-// STEP mode: four steps of C4 on track 1 (channel 1).
-tap(BUTTON, SEQ); render(0.05);
-check(leds()[LED.SEQ] === 1 && padLabel(0) === '1', 'SEQ: STEP mode, SEQ LED lit, pads are steps');
-for (const pad of [0, 4, 8, 12]) tap(PAD, pad);
-tap(BUTTON, PLAY);
-const messages = render(2.0);
-const c4 = ons(messages, 0);
-const clocks = messages.filter(v => (v & 0xff) === 0xf8).length;
-check((messages[0] & 0xff) === 0xfa, 'Start (FA) first');
-check(c4.length === 4 && c4.every(v => ((v >> 8) & 0x7f) === 60), `4 note-ons of C4 on channel 1 in 2 s at 120 BPM (got ${c4.length})`);
-check(clocks >= 94 && clocks <= 98, `MIDI clock at 24 PPQN (got ${clocks} in 2 s)`);
-check(peak > 0.01, `simulator instrument audible (peak ${peak.toFixed(3)})`);
-check(leds()[LED.PLAY] === 1, 'SEQ PLAY LED lit while playing');
-
-// SHIFT + pad selects a step without toggling it; keys then set its notes.
-event(BUTTON, KNOB_BANK, 1); tap(PAD, 2); event(BUTTON, KNOB_BANK, 0);
-tap(KEY, 7);                                             // G3 = 55 into step 3
-let list = render(2.0);
-check(ons(list, 0).filter(v => ((v >> 8) & 0x7f) === 55).length === 2, 'SHIFT + pad 3, then key G3: step 3 plays G3 (twice in 2 s)');
-
-// Back to TRACK pads; mute track 1 with bottom pad 1 (instant by default).
-tap(BUTTON, SEQ); drain();
-tap(PAD, 8);
-list = render(1.0);
-check(padLabel(8) === 'M1 OFF' && ons(list, 0).length === 0, 'bottom pad 1 mutes track 1: no notes for 1 s');
-tap(PAD, 8);
-list = render(1.0);
-check(ons(list, 0).length >= 2, 'bottom pad 1 again: track 1 plays again');
-
-// Track select with the top row; keys follow the selected track.
-tap(PAD, 2); drain();
-event(KEY, 0, 90);
-list = drain();
-check(list.some(v => (v & 0xffff) === (0x99 | (48 << 8))), 'top pad 3 selects T-8 DRUMS: key C3 plays on channel 10');
-event(KEY, 0, 0);
-tap(PAD, 0); drain();
-event(KEY, 0, 90); tap(PAD, 1); event(KEY, 0, 0);
-list = drain();
-check(list.some(v => (v & 0xffff) === (0x80 | (48 << 8))), 'a key held while the track changes ends on its own track (channel 1)');
-tap(PAD, 0);
-
-// Knob K1 on the TRACK screen sends the S-1 template's CUTOFF (CC 74) on channel 1.
-drain(); event(ENCODER, 0, 5);
-list = drain();
-check(list.some(v => v === ((3 << 24) | 0xb0 | (74 << 8) | (69 << 16))), 'K1 on the TRACK screen: CC 74 = 69 on channel 1');
-
-// OCTAVE+ moves the keys up an octave.
-tap(BUTTON, OCT_UP); drain();
-tap(KEY, 0); list = drain();
-check(list.some(v => (v & 0xffff) === (0x90 | (60 << 8))), 'OCTAVE+: key 0 plays C4');
-
-// GLOBE menu; SHIFT + GLOBE diagnostics; REC arms.
-tap(BUTTON, GLOBE); render(0.05);
-check(leds()[LED.GLOBE] === 1 && !leds()[LED.PARA], 'GLOBE: menu screen, GLOBE LED lit');
-tap(BUTTON, GLOBE);
-event(BUTTON, KNOB_BANK, 1); tap(BUTTON, GLOBE); event(BUTTON, KNOB_BANK, 0); render(0.05);
-check(!leds()[LED.GLOBE] && !leds()[LED.PARA], 'SHIFT + GLOBE: diagnostics page');
-tap(BUTTON, GLOBE); tap(BUTTON, GLOBE);
-tap(BUTTON, REC); render(0.05);
-check(leds()[LED.REC] === 1, 'SEQ REC arms (REC LED lit)');
-tap(BUTTON, REC);
-
-// PARA held + key 3 = CHN 4 for the selected track.
-event(BUTTON, PARA, 1); tap(KEY, 3); event(BUTTON, PARA, 0); drain();
-tap(KEY, 0); list = drain();
-check(list.some(v => (v & 0xff) === 0x93), 'PARA + key 4 (CHN 4): track 1 now plays on channel 4');
-
-// SHIFT + top C = RESET: stop, notes off.
-event(BUTTON, KNOB_BANK, 1); tap(KEY, 36); event(BUTTON, KNOB_BANK, 0);
-list = drain();
-check(list.some(v => (v & 0xff) === 0xfc) && list.some(v => (v & 0xffff) === (0xb3 | (123 << 8))), 'SHIFT + top C (RESET): Stop and All Notes Off');
-list = render(0.5);
-check(!list.some(v => (v & 0xff) === 0xf8) && !leds()[LED.PLAY], 'stopped after RESET (no clock, PLAY LED off)');
-check(pixels().subarray(4 * 240, 18 * 240).some(v => v), 'SeqAdv screen drawn');
-
+  for (const [kind, id] of held.values()) event(kind, id, 0);
+  watch(run(0.1)); if (lit(B.PLAY)) watch(press(B.PLAY));
+  watch(hold(B.SHIFT, () => press(B.PLAY))); watch(run(3));
+  check(!bad, 'only valid MIDI bytes'); check(!sound.size, `no hanging note after 12000 random actions (${[...sound.keys()].map(k => (k >> 8) + 1 + ':' + (k & 255))})`);
+});
+section = 'installer'; boot(); c.sim_seqadv_sound(3);
+{ const render = run;
 // Installer sample check (app/transfer.c): the page's project-library
 // protocol (sdk/WebUpdate.js demoFrame/demoParse) gets a valid library info
 // and "samples ready" (sdk/Samples.js status() === 2); everything else is
@@ -156,19 +239,5 @@ check(pixels().subarray(4 * 240, 18 * 240).some(v => v), 'SeqAdv screen drawn');
   check(writes.every(r => r && r[0] === 71), 'installer: sample/project writes and saves refused (71)');
   c.sim_midi_capture(0);
 }
-
-// Hardware report 2026-11-28: SEQ, SEQ PLAY, then PARA left the pads in STEP
-// mode with both SEQ and PARA lit. PARA, SEQ and PATCH are one mode at a time.
-{
-  const PATCH = 12;
-  event(BUTTON, PARA, 1); event(BUTTON, PARA, 0);
-  tap(BUTTON, SEQ); tap(BUTTON, PLAY); render(0.2);
-  event(BUTTON, PARA, 1); event(BUTTON, PARA, 0); render(0.1);
-  check(leds()[LED.PARA] === 1 && !leds()[LED.SEQ] && /^T\d/.test(padLabel(0)),
-    `PARA from SEQ: track pads back ("${padLabel(0)}"), PARA lit, SEQ off`);
-  tap(BUTTON, PATCH); render(0.05);
-  check(leds()[LED.PATCH] === 1 && !leds()[LED.PARA] && !leds()[LED.SEQ], 'PATCH: only PATCH lit');
-  event(BUTTON, PARA, 1); event(BUTTON, PARA, 0); render(0.05);
-  check(leds()[LED.PARA] === 1 && !leds()[LED.PATCH] && /^T\d/.test(padLabel(0)), 'PARA from PATCH: track pads, only PARA lit');
-  tap(BUTTON, PLAY); render(0.05);
 }
+console.log(`seqadv panel: ${checks} checks, ${failures} failures`);

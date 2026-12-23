@@ -1,23 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
-/* SeqAdv: the step sequencer (M2: 16 tracks, pads, buttons, screens).
- * Since M1.5 this is the whole firmware UI: the unit boots into it
- * (groove_screen_init -> sq_boot) and there is no stock screen to leave to.
- * The instrument library receives no panel events and the stock MIDI router
- * sends nothing (app/midi_router.c), so this file alone owns MIDI out on DIN
- * and USB, through fm1_midi_send_port from the control task. The firmware
- * update path is in the library, untouched.
+/* SeqAdv panel: controls, live playing, recording, saving (M3).
+ * Design and control tables: docs/seqadv/M3-final-design.md. One rule: TAP a
+ * button to go there or switch it; HOLD it and pads, keys and knobs are its
+ * options (sq.hold; the screen shows them, seqadv_screens.inc).
  *
- * Timing (proven in M0, unchanged): the scan interrupt checks the 24 MHz
+ * Timing (proven in M0/M1.5, unchanged): the scan interrupt checks the 24 MHz
  * tick deadline (seqadv_clock.h) and wakes the control task; sq_service()
  * runs first in groove_screen_control and again before every screen band.
+ * All MIDI leaves through fm1_midi_send_port from the control task.
  *
- * Screens use the two-pass band renderer of screen.c (paint_fill, text,
- * paint_changed, paint_flush): only bands whose widgets changed are drawn,
- * one 240 x 16 band per free LCD DMA, with fm1_screen_submit.
- * Design and control tables: docs/seqadv/M2-design.md.
- *
- * Included at the end of screen.c to reuse its font and band buffer.
- * Control task only. No allocation, no Flash writes, no blocking draws. */
+ * Included at the end of screen.c (font, band renderer). Control task only.
+ * No allocation, no blocking draws; Flash is written only while stopped. */
 #ifdef FM1_OPEN_WEB
 /* The browser simulator has no hardware counter: derive it from milliseconds. */
 static uint32_t sq_ticks(void) { return fm1_millis() * 24000U; }
@@ -28,51 +21,40 @@ static void sq_unlock(uint32_t state) { (void)state; }
 static uint32_t sq_ticks(void) { return fm1_device_ticks(); }
 static uint32_t sq_lock(void) { return fm1_device_irq_save(); }
 static void sq_unlock(uint32_t state) { fm1_device_irq_restore(state); }
+void smk37_led(unsigned id, unsigned on);
+void smk37_pad_sense(unsigned level);
 #endif
-
 #include "seqadv_clock.h"
 #include "seqadv_seq.h"
+#include "seqadv_play.h"
+#include "seqadv_store.h"
 struct seqadv_clock seqadv_clock;
 volatile uint8_t seqadv_phase;
 
-/* Physical control IDs from smk37_control_event, verified on the Elite
- * (DIAG page, 2026-11-28). Buttons by printed name: */
-enum { SQ_BTN_KNOB_BANK = 0, SQ_BTN_FADER_BANK = 1, SQ_BTN_LEFT = 2, SQ_BTN_RIGHT = 3,
-       SQ_BTN_OCT_DOWN = 4, SQ_BTN_OCT_UP = 5, SQ_BTN_ARP = 6, SQ_BTN_NOTE_REPEAT = 7,
-       SQ_BTN_SCALE = 8, SQ_BTN_CHORD = 9, SQ_BTN_GLOBE = 10, SQ_BTN_BT = 11, SQ_BTN_PATCH = 12,
-       SQ_BTN_PARA = 13, SQ_BTN_FX = 14, SQ_BTN_SEQ = 15, SQ_BTN_PLAY = 16, SQ_BTN_REC = 17 };
-/* fm1_led_set indices of those buttons (app/board/panel.c maps them to the
- * scanner's LED slots, which are numbered like the raw button IDs). KNOB
- * BANK and FADER BANK have no fm1_led_set index: panel.c drives them from
- * smk37_shift_led / smk37_fader_bank. */
-enum { SQ_LED_PARA = 6, SQ_LED_GLOBE = 7, SQ_LED_PATCH = 8, SQ_LED_SEQ = 11, SQ_LED_PLAY = 12, SQ_LED_REC = 13 };
-/* SHIFT (KNOB BANK held) + key: the printed key functions. Keys 0..36 from
- * the lowest C. PARA held + keys 0..15 = CHN 1..16 (second printed line). */
-enum { SQ_KEY_GATE_UP = 9, SQ_KEY_GATE_DOWN = 10, SQ_KEY_TAP = 11, SQ_KEY_SWING_UP = 12,
-       SQ_KEY_SWING_DOWN = 13, SQ_KEY_TEMPO_UP = 14, SQ_KEY_TEMPO_DOWN = 15,
-       SQ_KEY_RATE = 24 /* 24..31: 1/4 1/4T 1/8 1/8T 1/16 1/16T 1/32 1/32T */, SQ_KEY_RESET = 36 };
-enum { SQ_KEYS = 37, SQ_PADS = 16, SQ_PAGES = SEQ_STEPS / 16, SQ_NONE = 255,
-       SQ_KEY_BASE = 48 /* key 0 = C3 at octave 0 */, SQ_SHIFT_TAP_MS = 250 };
-enum { SQ_PADS_TRACK, SQ_PADS_STEP, SQ_PADS_PLAY };              /* what the pads do */
-enum { SQ_SCREEN_TRACK, SQ_SCREEN_STEPS, SQ_SCREEN_MENU, SQ_SCREEN_DIAG };
-enum { SQ_LAYOUT_ROWS, SQ_LAYOUT_SIXTEEN };                      /* TRACK pad layout */
-enum { SQ_MENU_QUANTISE, SQ_MENU_SWING, SQ_MENU_LAYOUT, SQ_MENU_CLOCK_DIN, SQ_MENU_CLOCK_USB,
-       SQ_MENU_PORTS, SQ_MENU_TYPE, SQ_MENU_ITEMS };
+/* Physical control IDs, verified on the Elite (2026-11-28). The button LED
+ * slots (smk37_led) have the same numbers; 18 is SEQ PLAY's second light. */
+enum { B_KNOB_BANK, B_FADER_BANK, B_LEFT, B_RIGHT, B_OCT_DOWN, B_OCT_UP, B_ARP, B_REPEAT, B_SCALE, B_CHORD,
+       B_GLOBE, B_BT, B_PATCH, B_PARA, B_FX, B_SEQ, B_PLAY, B_REC, B_COUNT };
+/* Printed key functions, keys 0..36 from the lowest C. */
+enum { KEY_ARP_MODE = 0 /* 0..6 */, KEY_ARP_OCT = 7, KEY_ARP_LATCH = 8, KEY_GATE_UP = 9, KEY_GATE_DOWN = 10, KEY_TAP = 11,
+       KEY_SWING_UP = 12, KEY_SWING_DOWN = 13, KEY_TEMPO_UP = 14, KEY_TEMPO_DOWN = 15, KEY_RATE = 24, KEY_RESET = 36 };
+enum { SQ_KEYS = 37, SQ_PADS = 16, SQ_NONE = 255, SQ_KEY_BASE = 48 /* key 0 = C3 at octave 0 */, SQ_TAP_MS = 250,
+       SQ_FADER_PITCH = 4, SQ_FADER_MOD = 5, SQ_SLOT_FADER = 32, SQ_SLOT_PITCH = 36, SQ_SLOT_MOD = 37 };
+enum { PADS_TRACK, PADS_STEP, PADS_PLAY };              /* what the pads do */
+enum { VIEW_MAIN, VIEW_MENU, VIEW_SONG, VIEW_DIAG };    /* on top of the pad mode's own screen */
+enum { VEL_SOFT, VEL_LINEAR, VEL_HARD, VEL_FIXED, VEL_CURVES };
 
-/* Knob and fader CC map, per track, in RAM (M2): 4 knob banks x 8 knobs,
- * then 4 faders. Values are what was last sent (encoders are relative). */
+/* Controls per track: 4 knob banks x 8, then 4 faders. cc 255: not mapped. */
 enum { SQ_KNOB_BANKS = 4, SQ_KNOBS = 8, SQ_FADERS = 4, SQ_CONTROLS = SQ_KNOB_BANKS * SQ_KNOBS + SQ_FADERS,
-       SQ_LABEL = 8 };
+       SQ_LABEL = 8, SQ_CC_NONE = 255 };
 struct sq_control { char label[SQ_LABEL]; uint8_t cc, value; };
-static struct sq_control sq_map[SEQ_TRACKS][SQ_CONTROLS];
-static uint8_t sq_map_template[SEQ_TRACKS];
 /* Built-in templates. CC numbers of the S-1 and the P-6 granular part come
  * from Roland's published charts (S-1 manual v1.02 "MIDI implementation";
  * P-6 manual "Control change message"); see M2-design.md. The T-8 (v1.02
  * chart: no control change), the P-6 sample pads and the FM-1 get the
  * generic map; an empty label shows as "CC nn". */
 struct sq_template { char bank[SQ_KNOB_BANKS][12]; struct { char label[SQ_LABEL + 1]; uint8_t cc; } control[SQ_CONTROLS]; };
-enum { SQ_TEMPLATE_GENERIC, SQ_TEMPLATE_S1, SQ_TEMPLATE_P6_GRAN, SQ_TEMPLATES };
+enum { SQ_TEMPLATE_GENERIC, SQ_TEMPLATE_S1, SQ_TEMPLATE_P6_GRAN, SQ_TEMPLATE_NONE /* notes only: T-8 */, SQ_TEMPLATES };
 static const struct sq_template sq_templates[SQ_TEMPLATES] = {
     {{"GENERIC 1", "GENERIC 2", "GENERIC 3", "GENERIC 4"},
      {{"", 74}, {"", 71}, {"", 73}, {"", 72}, {"", 75}, {"", 76}, {"", 77}, {"", 78},
@@ -91,83 +73,160 @@ static const struct sq_template sq_templates[SQ_TEMPLATES] = {
       {"HEAD POS", 19}, {"HEAD SPD", 20}, {"GRAINS", 21}, {"SIZE", 23}, {"SPREAD", 25}, {"SHAPE", 15}, {"DETUNE", 13}, {"TIME JIT", 68},
       {"COARSE", 76}, {"FINE", 18}, {"LO-FI", 17}, {"PAN", 10}, {"AUTO PAN", 9}, {"SND DLY", 85}, {"SND REV", 86}, {"REVERSE", 3},
       {"FLT TYPE", 12}, {"LVL JIT", 14}, {"TIME KF", 16}, {"CUT KF", 26}, {"VEL SENS", 78}, {"SAMPLE", 88}, {"REV TIME", 89}, {"DLY TIME", 90},
-      {"LEVEL", 7}, {"PAN", 10}, {"REV LVL", 91}, {"DLY LVL", 92}}}};
-
+      {"LEVEL", 7}, {"PAN", 10}, {"REV LVL", 91}, {"DLY LVL", 92}}},
+    {{"NOTES ONLY", "NOTES ONLY", "NOTES ONLY", "NOTES ONLY"}, {{"", 0}}}};
 /* One colour per track (0xRRGGBB): screen and pads. */
 static const uint32_t sq_colours[16] = {
     0xff5a5a, 0xffb02e, 0xffe14d, 0x7cf08a, 0x4fd6c8, 0x5fa8ff, 0xb58cff, 0xff7fd0,
     0xff8d6a, 0xd8c65a, 0x9be37a, 0x5ee0e0, 0x6f8cff, 0xc79bff, 0xff9fb8, 0xcfcfcf};
-static const uint8_t sq_rates[8] = {96, 64, 48, 32, 24, 16, 12, 8};   /* key order RATE 1/4 .. 1/32T */
-static const uint8_t sq_gates[9] = {3, 6, 12, 18, 24, 36, 48, 72, 96};
+static const uint8_t sq_rates[8] = {96, 64, 48, 32, 24, 16, 12, 8};     /* RATE keys 1/4 .. 1/32T */
+static const uint8_t sq_grids[6] = {0, 48, 32, 24, 16, 12};             /* timing correct */
+static const uint8_t sq_swing_ticks[SEQ_SWINGS] = {0, 2, 4, 6, 8, 12};
+
+/* Everything a project holds besides the engine's stream. Bytes only: the
+ * struct is the storage format (version in [0]). */
+struct sq_project {
+    uint8_t version, bpm_low, bpm_high, count_in, click;    /* click: 0 off, else track + 1 */
+    uint8_t key_curve, key_fixed, pad_curve, pad_fixed, pad_sense, key_lock, pressure;
+    uint8_t fader_jump, transpose_latch, clock_in, pad_layout, gate, slot;
+    uint8_t arp_mode, arp_rate, arp_octaves, arp_gate, arp_latch, repeat_rate, scale, root, chord;
+    uint8_t reserved[13];
+    uint8_t template_id[SEQ_TRACKS];
+    struct sq_control map[SEQ_TRACKS][SQ_CONTROLS];
+};
+_Static_assert(sizeof(struct sq_project) == 56 + SEQ_TRACKS * SQ_CONTROLS * 10, "no padding in the stored block");
+enum { SQ_PROJECT_VERSION = 1, SQ_WORK_SLOT = STORE_SLOTS - 1, SQ_PROJECTS = STORE_SLOTS - 1, SQ_AUTOSAVE_MS = 3000 };
+static struct sq_project pr;
 
 static struct {
-    uint8_t active, shift, shift_used, para_held;
-    uint8_t track, bank, knob_bank, pads, screen, menu_return, layout, menu_item, rec;
+    uint8_t active, track, bank, pads, view, second;    /* second: the second view of STEP / PLAY */
+    uint8_t shift, shift_used, hold, hold_used, repeat_was;
+    uint8_t knob_bank, step_page /* 0 STEP, 1..4 banks */, page, step, lane;
+    uint8_t follow;                         /* external clock: 1 waiting for a pulse, 2 following */
+    uint8_t rec, counting, arp_on, repeat_on, chord_on, scale_on;
     int8_t octave;
-    uint8_t page, selected, sticky, gate;
-    uint8_t pad_held, pad_keyed;            /* pad held for note entry; keys added */
-    uint8_t last[SEQ_NOTES], last_count;    /* last notes played on the keys */
-    uint8_t live_note[SQ_KEYS], live_channel[SQ_KEYS], live_ports[SQ_KEYS], live_down;
-    uint8_t pad_note[SQ_PADS], pad_channel[SQ_PADS], pad_ports[SQ_PADS];
-    uint8_t faders_known, repeat_key, tap_count;
-    uint32_t shift_since, repeat_at, taps[4], leds;
-    /* Lateness = send time - due time, in 24 MHz ticks. */
+    uint16_t pads_down;                     /* STEP mode: pads held */
+    uint8_t pads_edited, step_keyed, seq_first;
+    uint8_t last[4], last_count, last_velocity, keys_down;
+    uint8_t sustain, bend_track, bend_active, mod_track, mod_active;
+    uint8_t fader_seen, fader_live, fader_at[SQ_FADERS];
+    uint8_t menu, song, repeat_key, tap_count, first_draw;
+    uint32_t hold_since, shift_since, pad_since, repeat_at, taps[4], leds, free_tick;
+    int32_t count_ticks;
+    /* saving */
+    uint32_t saved_revision, saved_check, dirty_since;
+    uint8_t store_ok, save_wanted, save_slot, saving, dirty;
+    /* big message: last control touched, or a notice */
+    char toast_name[14], toast_value[14]; uint32_t toast_until; int16_t toast_bar;
+    /* Lateness = send time - due time, in 24 MHz ticks (DIAG). */
     uint32_t late_min, late_max, late_sum, late_count, late_peak, late_over, overruns, errors;
     uint32_t shown_late_min, shown_late_max, shown_late_avg, window_start;
-    uint32_t over_phase[3], phase_max[3];   /* late ticks by activity; longest read / draw */
+    uint32_t over_phase[3], phase_max[3];
     uint8_t kind, id; int16_t value; uint32_t events;
-    uint8_t diag_page;                      /* DIAG: 0 timing, 1 pad LEDs (K1) */
+    uint8_t diag_page;
 } sq;
 
 int seqadv_active(void) { return sq.active; }
 unsigned seqadv_fader_bank(void) { return sq.bank; }
 unsigned seqadv_shift(void) { return sq.shift; }
+static int sq_clamp(int value, int low, int high) { return value < low ? low : value > high ? high : value; }
+static unsigned sq_seq(void) { return seq_current(sq.track); }  /* the sequence shown and edited */
+static int sq_is_drum(void) { return (seq_track(sq.track)->flags & SEQ_FLAG_DRUM) != 0; }
+/* The options of the held button are showing: at once when used, else after the tap time. */
+static unsigned sq_layer(void)
+{
+    if (sq.hold == SQ_NONE) return SQ_NONE;
+    return sq.hold_used || fm1_millis() - sq.hold_since >= SQ_TAP_MS ? sq.hold : SQ_NONE;
+}
 
-/* Engine output: one message to DIN and/or USB. A full queue is counted,
- * never retried late. USB may be unplugged, so only its full queue counts. */
+/* ---- Output ---- */
+/* A full queue is counted, never retried late. USB and BLE may be absent. */
 static void sq_emit(unsigned ports, const uint8_t *bytes, unsigned n)
 {
-    for (unsigned port = 0; port < 2; ++port)
+    if (n == 1 && pr.clock_in) ports &= ~(1U << pr.clock_in);   /* never send the clock back where it comes from */
+    for (unsigned port = 0; port < 3; ++port)
         if (ports & (1U << port)) {
             int r = fm1_midi_send_port(port, bytes, n);
             if (r == -2 || (r && port == FM1_MIDI_DIN)) ++sq.errors;
         }
 }
-static void sq_send3(unsigned ports, unsigned status, unsigned a, unsigned b)
+static void sq_send(unsigned track, unsigned status, unsigned a, unsigned b)
 {
-    uint8_t m[3] = {(uint8_t)status, (uint8_t)(a & 127U), (uint8_t)(b & 127U)};
-    sq_emit(ports, m, 3);
+    const struct seq_track *t = seq_track(track);
+    uint8_t m[3] = {(uint8_t)(status | t->channel), (uint8_t)(a & 127U), (uint8_t)(b & 127U)};
+    if (t->ports) sq_emit(t->ports, m, status == 0xd0 ? 2 : 3);
 }
-static void sq_tempo(unsigned bpm)
+static void sq_bend(unsigned track, unsigned value)     /* 0..127, centre 64 -> 14 bit */
 {
-    if (bpm < 30) bpm = 30;
-    if (bpm > 300) bpm = 300;
+    unsigned bend = value >= 127U ? 16383U : value << 7;
+    if (pr.template_id[track] != SQ_TEMPLATE_NONE) sq_send(track, 0xe0, bend & 127U, bend >> 7);
+}
+/* A control slot's value goes out: knob/fader CC, pitch bend or CC 1. */
+static void sq_slot_send(unsigned track, unsigned slot, unsigned value)
+{
+    if (slot < SQ_CONTROLS) { if (pr.map[track][slot].cc < 128) sq_send(track, 0xb0, pr.map[track][slot].cc, value); }
+    else if (slot == SQ_SLOT_PITCH) sq_bend(track, value);
+    else if (slot == SQ_SLOT_MOD && pr.template_id[track] != SQ_TEMPLATE_NONE) sq_send(track, 0xb0, 1, value);
+}
+/* Engine: a lock is due, or (-1) over: back to the control's own value. */
+static void sq_engine_control(unsigned track, unsigned slot, int value)
+{
+    if (value < 0) value = slot < SQ_CONTROLS ? pr.map[track][slot].value : slot == SQ_SLOT_PITCH ? 64 : 0;
+    sq_slot_send(track, slot, (unsigned)value);
+}
+static const struct seq_out sq_out = {sq_emit, sq_engine_control};
+/* Notes made by the keys and pads (after scale, chord, arp, repeat). */
+static void sq_play_out(unsigned track, unsigned note, unsigned velocity)
+{
+    sq_send(track, velocity ? 0x90 : 0x80, note, velocity);
+    if (!velocity) seq_record_off(track, note);         /* ignored unless it was recorded */
+    else if (sq.rec && seq_running() && sq.hold != B_FX) (void)seq_record_on(track, note, velocity);
+}
+
+/* ---- Clock ---- */
+static void sq_tempo(int bpm)
+{
+    bpm = sq_clamp(bpm, 30, 300);
     /* 96 PPQN: 24 MHz * 60 / (bpm * 96) = 15,000,000 / bpm counter ticks. */
     uint32_t state = sq_lock();
-    seqadv_clock.bpm = bpm; seqadv_clock.period = 15000000U / bpm; seqadv_clock.rem = 15000000U % bpm;
-    seqadv_clock.acc = 0;
+    seqadv_clock.bpm = (uint32_t)bpm; seqadv_clock.period = 15000000U / (uint32_t)bpm;
+    seqadv_clock.rem = 15000000U % (uint32_t)bpm; seqadv_clock.acc = 0;
+    sq_unlock(state);
+    pr.bpm_low = (uint8_t)bpm; pr.bpm_high = (uint8_t)(bpm >> 8);
+}
+static void sq_clock_start(void)
+{
+    uint32_t state = sq_lock();
+    seqadv_clock.produced = seqadv_clock.consumed = seqadv_clock.acc = seqadv_clock.retries = 0;
+    seqadv_clock.next = sq_ticks() + seqadv_clock.period;
+    seqadv_clock.running = 1;
     sq_unlock(state);
 }
-static void sq_run(unsigned run)
+static void sq_late_reset(void)
 {
-    if (!seqadv_clock.bpm) sq_tempo(120);
-    if (run && !seqadv_clock.running) {
-        sq.late_min = ~0U; sq.late_max = sq.late_sum = sq.late_count = 0;
-        sq.late_peak = sq.late_over = sq.overruns = sq.errors = 0;
-        memset(sq.over_phase, 0, sizeof sq.over_phase); memset(sq.phase_max, 0, sizeof sq.phase_max);
-        seq_start(sq_emit);                 /* 0xFA; the first tick carries 0xF8 and step 0 */
-        uint32_t state = sq_lock();
-        seqadv_clock.produced = 0; seqadv_clock.consumed = 0; seqadv_clock.acc = 0; seqadv_clock.retries = 0;
-        seqadv_clock.next = sq_ticks() + seqadv_clock.period;
-        seqadv_clock.running = 1;
-        sq_unlock(state);
-    } else if (!run && seqadv_clock.running) {
-        seqadv_clock.running = 0;
-        seq_stop(sq_emit);                  /* releases every sounding note, 0xFC */
-    }
+    sq.late_min = ~0U; sq.late_max = sq.late_sum = sq.late_count = 0;
+    sq.late_peak = sq.late_over = sq.overruns = sq.errors = 0;
+    memset(sq.over_phase, 0, sizeof sq.over_phase); memset(sq.phase_max, 0, sizeof sq.phase_max);
 }
-/* Enter an activity phase; returns the time, and records how long the
- * previous phase (1 panel read, 2 draw) lasted. */
+static int sq_playing(void) { return seq_running() || sq.counting; }
+static void sq_toast(const char *name, const char *value, int bar);
+static void sq_play(void)
+{
+    if (sq_playing()) return;
+    if (pr.clock_in) { sq.follow = 1; sq_toast("WAITING", "FOR CLOCK", -1); return; }  /* starts on the next pulse */
+    if (sq.saving) { store_save_cancel(); sq.saving = 0; }  /* the previous version stays valid */
+    sq_late_reset();
+    if (sq.rec && pr.count_in) { sq.counting = 1; sq.count_ticks = pr.count_in * SEQ_BAR_TICKS; }
+    else { seq_start(); play_transport(1); }    /* 0xFA; the first tick carries 0xF8 and step 0 */
+    sq_clock_start();
+}
+static void sq_stop(void)
+{
+    sq.counting = 0; sq.follow = 0;
+    if (seq_running()) { seq_stop(); play_transport(0); }   /* releases every sequenced note, 0xFC */
+    if (!play_busy()) seqadv_clock.running = 0;
+}
+/* Enter an activity phase; records how long the previous one lasted. */
 static uint32_t sq_phase(unsigned phase, uint32_t started)
 {
     uint32_t now = sq_ticks(), previous = seqadv_phase;
@@ -175,20 +234,82 @@ static uint32_t sq_phase(unsigned phase, uint32_t started)
     seqadv_phase = (uint8_t)phase;
     return now;
 }
-/* Control task, first thing on every wake and before every screen band:
- * send what is due. */
+static void sq_click(uint32_t tick)
+{
+    if (!pr.click || !sq.rec || tick % SEQ_PPQN) return;
+    unsigned track = pr.click - 1U;
+    sq_send(track, 0x90, 42, tick % SEQ_BAR_TICKS ? 70 : 120); sq_send(track, 0x80, 42, 0);
+}
+/* ---- Following an external clock ---- (24 pulses per beat, menu CLOCK IN)
+ * The MIDI routing task only stores the arrival time. The control task keeps
+ * the same tick clock running as with the internal tempo and steers its
+ * period and phase, so the jitter of USB or Bluetooth is not passed on. */
+static struct { uint32_t at[16]; uint8_t status[16]; volatile uint32_t in, out; } sq_pulse;
+void seqadv_clock_in(unsigned source, unsigned status)
+{
+    if (!sq.active || !pr.clock_in || source != pr.clock_in || sq_pulse.in - sq_pulse.out >= 16U) return;
+    sq_pulse.at[sq_pulse.in & 15U] = sq_ticks(); sq_pulse.status[sq_pulse.in & 15U] = (uint8_t)status;
+    ++sq_pulse.in;
+    fm1_control_request();
+}
+static void sq_stop(void);
+static void sq_follow(void)
+{
+    static uint32_t last, average, count;
+    while (sq_pulse.out != sq_pulse.in) {
+        uint32_t at = sq_pulse.at[sq_pulse.out & 15U], status = sq_pulse.status[sq_pulse.out & 15U];
+        ++sq_pulse.out;
+        if (status == 0xfa || status == 0xfb) { sq_stop(); sq.follow = 1; continue; }
+        if (status == 0xfc) { sq_stop(); sq.follow = 0; continue; }
+        uint32_t interval = at - last;
+        last = at;
+        if (interval < 200000U || interval > 5000000U) { if (!average) average = 500000U; }  /* 300 .. 12 BPM */
+        else if (!average || interval > average + average / 4U || interval < average - average / 4U) average = interval;
+        else average = average + (uint32_t)((int32_t)(interval - average) / 8);
+        uint32_t period = average / 4U, bpm = (60000000U + average / 2U) / average;
+        if (sq.follow == 1) {               /* this pulse is tick 0 */
+            sq.follow = 2; count = 0;
+            sq_late_reset(); seq_start(); play_transport(1);
+            uint32_t state = sq_lock();
+            seqadv_clock.produced = seqadv_clock.consumed = seqadv_clock.acc = seqadv_clock.retries = seqadv_clock.rem = 0;
+            seqadv_clock.bpm = bpm; seqadv_clock.period = period; seqadv_clock.next = at; seqadv_clock.running = 1;
+            sq_unlock(state);
+        } else if (sq.follow == 2) {        /* pulse n is tick 4n */
+            ++count;
+            uint32_t state = sq_lock();
+            int32_t error = (int32_t)(at - (seqadv_clock.next + (count * 4U - seqadv_clock.produced) * period));
+            int32_t step = error / (pr.clock_in == FM1_MIDI_BLE ? 16 : 4), most = (int32_t)period / 2;
+            seqadv_clock.next += (uint32_t)(step > most ? most : step < -most ? -most : step);
+            seqadv_clock.period = period; seqadv_clock.rem = seqadv_clock.acc = 0; seqadv_clock.bpm = bpm;
+            sq_unlock(state);
+        } else seqadv_clock.bpm = bpm;
+    }
+    /* The clock went away without a Stop: do not run on alone. */
+    if (sq.follow == 2 && (int32_t)(sq_ticks() - last) > 12000000) { sq_stop(); sq.follow = 0; }
+}
+/* Control task, first thing on every wake and before every screen band: send what is due. */
 static void sq_service(void)
 {
 #ifdef FM1_OPEN_WEB
-    /* No scan interrupt in the simulator: poll the clock from here. */
-    while (seqadv_clock_poll(sq_ticks())) {}
+    while (seqadv_clock_poll(sq_ticks())) {}    /* no scan interrupt in the simulator */
 #endif
+    if (pr.clock_in) sq_follow();
     while (seqadv_clock.running && seqadv_clock.consumed != seqadv_clock.produced) {
         uint32_t behind = seqadv_clock.produced - seqadv_clock.consumed;
         if (behind > 8U) { sq.overruns += behind - 8U; seqadv_clock.consumed += behind - 8U; }
         uint32_t tick = seqadv_clock.consumed++;
         uint32_t late = sq_ticks() - seqadv_clock.due[tick & 7U];
-        seq_tick(sq_emit);
+        if (sq.counting) {
+            uint32_t passed = pr.count_in * SEQ_BAR_TICKS - (uint32_t)sq.count_ticks;
+            if (!sq.count_ticks) { sq.counting = 0; seq_start(); play_transport(1); }
+            else { sq_click(passed); --sq.count_ticks; }
+        }
+        if (seq_running()) {
+            uint32_t position = seq_ticks();
+            seq_tick();
+            sq_click(position);
+            play_tick(position, sq_swing_ticks[seq_swing()]);
+        } else if (!sq.counting) play_tick(sq.free_tick++, sq_swing_ticks[seq_swing()]);
         if (late < sq.late_min) sq.late_min = late;
         if (late > sq.late_max) sq.late_max = late;
         if (late > sq.late_peak) sq.late_peak = late;
@@ -196,421 +317,12 @@ static void sq_service(void)
         sq.late_sum += late; ++sq.late_count;
     }
 }
-
-/* Real-time recording (next milestone) hooks in here: every live note from
- * the keys or the PATCH pads, on the selected track, while REC is armed.
- * Nothing is recorded yet. */
-static void sq_record(unsigned track, unsigned note, unsigned velocity)
+/* Arp and repeat need ticks while the sequencer is stopped. */
+static void sq_clock_follow(void)
 {
-    (void)track; (void)note; (void)velocity;
+    if (!seqadv_clock.running && play_busy() && (sq.arp_on || sq.repeat_on)) sq_clock_start();
+    else if (seqadv_clock.running && !sq_playing() && !play_busy()) seqadv_clock.running = 0;
 }
-
-/* Live notes from the keys, on the track's channel and ports at press time:
- * a held note ends on the track it started on. */
-static void sq_live(unsigned key, unsigned velocity)
-{
-    if (sq.live_note[key] != SQ_NONE) {
-        sq_send3(sq.live_ports[key], 0x80U | sq.live_channel[key], sq.live_note[key], 0);
-        sq.live_note[key] = SQ_NONE; --sq.live_down;
-    }
-    if (!velocity) return;
-    if (velocity > 127U) velocity = 127;    /* a data byte must stay below 0x80 */
-    int note = SQ_KEY_BASE + 12 * sq.octave + (int)key;
-    if (note < 0 || note > 127) return;
-    const struct seq_track *t = seq_track(sq.track);
-    sq_send3(t->ports, 0x90U | t->channel, (unsigned)note, velocity);
-    sq.live_note[key] = (uint8_t)note; sq.live_channel[key] = t->channel; sq.live_ports[key] = t->ports;
-    ++sq.live_down;
-    if (sq.rec && seq_running()) sq_record(sq.track, (unsigned)note, velocity);
-}
-/* PATCH pads: bottom row first (pad 9 = base note), like the usual drum pad
- * layout; drum tracks start at their pad base (36, P-6 pads 48). */
-static unsigned sq_pad_play_note(unsigned pad)
-{
-    const struct seq_track *t = seq_track(sq.track);
-    int base = (t->flags & SEQ_FLAG_DRUM) ? t->pad_base : SQ_KEY_BASE + 12 * sq.octave;
-    int note = base + (int)(pad >= 8 ? pad - 8 : pad + 8);
-    return note < 0 ? 0 : note > 127 ? 127 : (unsigned)note;
-}
-static void sq_pad_live(unsigned pad, unsigned velocity)
-{
-    if (sq.pad_note[pad] != SQ_NONE) {
-        sq_send3(sq.pad_ports[pad], 0x80U | sq.pad_channel[pad], sq.pad_note[pad], 0);
-        sq.pad_note[pad] = SQ_NONE;
-    }
-    if (!velocity) return;
-    if (velocity > 127U) velocity = 127;
-    const struct seq_track *t = seq_track(sq.track);
-    unsigned note = sq_pad_play_note(pad);
-    sq_send3(t->ports, 0x90U | t->channel, note, velocity);
-    sq.pad_note[pad] = (uint8_t)note; sq.pad_channel[pad] = t->channel; sq.pad_ports[pad] = t->ports;
-    if (sq.rec && seq_running()) sq_record(sq.track, note, velocity);
-}
-static void sq_live_all_off(void)
-{
-    for (unsigned key = 0; key < SQ_KEYS; ++key) sq_live(key, 0);
-    for (unsigned pad = 0; pad < SQ_PADS; ++pad) sq_pad_live(pad, 0);
-}
-
-static void sq_map_init(void)
-{
-    for (unsigned t = 0; t < SEQ_TRACKS; ++t) {
-        unsigned id = t < 2 ? SQ_TEMPLATE_S1 : t == 5 ? SQ_TEMPLATE_P6_GRAN : SQ_TEMPLATE_GENERIC;
-        sq_map_template[t] = (uint8_t)id;
-        for (unsigned c = 0; c < SQ_CONTROLS; ++c) {
-            struct sq_control *m = &sq_map[t][c];
-            const char *label = sq_templates[id].control[c].label;
-            m->cc = sq_templates[id].control[c].cc;
-            m->value = c < SQ_KNOB_BANKS * SQ_KNOBS ? 64 : 0;
-            memset(m->label, 0, sizeof m->label);
-            if (*label) for (unsigned i = 0; i < SQ_LABEL && label[i]; ++i) m->label[i] = label[i];
-            else { m->label[0] = 'C'; m->label[1] = 'C'; m->label[2] = ' ';
-                   unsigned i = 3, v = m->cc;
-                   if (v >= 100) m->label[i++] = (char)('0' + v / 100);
-                   if (v >= 10) m->label[i++] = (char)('0' + v / 10 % 10);
-                   m->label[i] = (char)('0' + v % 10); }
-        }
-    }
-}
-/* A knob turned or a fader moved on the selected track: send its CC. */
-static void sq_control_value(unsigned index, int value, int send)
-{
-    struct sq_control *m = &sq_map[sq.track][index];
-    if (value < 0) value = 0;
-    if (value > 127) value = 127;
-    if (value == m->value) return;
-    m->value = (uint8_t)value;
-    const struct seq_track *t = seq_track(sq.track);
-    if (send) sq_send3(t->ports, 0xb0U | t->channel, m->cc, m->value);
-}
-
-/* Once at start-up, from groove_screen_init. */
-static void sq_boot(void)
-{
-    seq_init();
-    sq_map_init();
-    sq.gate = SEQ_DEFAULT_GATE; sq.last[0] = 60; sq.last_count = 1;   /* C4 */
-    memset(sq.live_note, SQ_NONE, sizeof sq.live_note); sq.live_down = 0;
-    memset(sq.pad_note, SQ_NONE, sizeof sq.pad_note);
-    sq.pad_held = SQ_NONE; sq.repeat_key = SQ_NONE;
-    sq.pads = SQ_PADS_TRACK; sq.screen = SQ_SCREEN_TRACK; sq.menu_return = SQ_SCREEN_TRACK;
-    sq.leds = ~0U; sq.window_start = fm1_millis();
-    sq_tempo(120);
-    sq.active = 1;
-}
-/* The scanner lost events (queue overflow): key-up, pad-up or SHIFT
- * release may be among them. End live notes and held states. */
-void seqadv_panic(void)
-{
-    sq_live_all_off();
-    sq.shift = 0; sq.para_held = 0; sq.pad_held = SQ_NONE; sq.repeat_key = SQ_NONE;
-}
-static int sq_clamp(int value, int low, int high) { return value < low ? low : value > high ? high : value; }
-
-static void sq_select(unsigned track)
-{
-    if (track >= SEQ_TRACKS) return;
-    sq.track = (uint8_t)track; sq.bank = (uint8_t)(track / 8U);
-    sq.sticky = 0; sq.pad_held = SQ_NONE;
-}
-static void sq_mute_toggle(unsigned track)
-{
-    /* A press while a change is queued cancels it. */
-    seq_mute(sq_emit, track, seq_mute_pending(track) ? seq_muted(track) : !seq_muted(track));
-}
-static void sq_page(int page)
-{
-    page = sq_clamp(page, 0, SQ_PAGES - 1);
-    sq.page = (uint8_t)page; sq.selected = (uint8_t)(page * 16); sq.sticky = 0; sq.pad_held = SQ_NONE;
-}
-static void sq_menu_change(int delta)
-{
-    unsigned t = sq.track;
-    switch (sq.menu_item) {
-    case SQ_MENU_QUANTISE: seq_set_mute_quantise((unsigned)sq_clamp((int)seq_mute_quantise() + delta, 0, SEQ_MUTE_MODES - 1)); break;
-    case SQ_MENU_SWING: seq_set_swing((unsigned)sq_clamp((int)seq_swing() + delta, 0, SEQ_SWINGS - 1)); break;
-    case SQ_MENU_LAYOUT: sq.layout = (uint8_t)sq_clamp((int)sq.layout + delta, 0, 1); break;
-    case SQ_MENU_CLOCK_DIN: case SQ_MENU_CLOCK_USB: {
-        unsigned bit = sq.menu_item == SQ_MENU_CLOCK_DIN ? SEQ_PORT_DIN : SEQ_PORT_USB;
-        unsigned ports = seq_clock_ports(), next = delta > 0 ? ports | bit : ports & ~bit;
-        /* A receiver that loses its clock while playing gets its Stop now. */
-        if (next != ports && !(next & bit) && seq_running()) { const uint8_t stop = 0xfc; sq_emit(bit, &stop, 1); }
-        seq_set_clock_ports(next);
-        break; }
-    case SQ_MENU_PORTS: {                   /* DIN+USB, DIN, USB, off */
-        static const uint8_t order[4] = {SEQ_PORTS_ALL, SEQ_PORT_DIN, SEQ_PORT_USB, 0};
-        int at = 0;
-        while (at < 3 && order[at] != seq_track(t)->ports) ++at;
-        seq_set_ports(t, order[sq_clamp(at + delta, 0, 3)]);
-        break; }
-    case SQ_MENU_TYPE: seq_set_drum(t, delta > 0); break;
-    default: break;
-    }
-}
-static void sq_gate_step(int delta)
-{
-    int at = 0;
-    while (at < 8 && sq_gates[at] < sq.gate) ++at;
-    sq.gate = sq_gates[sq_clamp(at + delta, 0, 8)];
-}
-static void sq_tap(uint32_t now)
-{
-    if (sq.tap_count && now - sq.taps[(sq.tap_count - 1U) & 3U] > 2000U) sq.tap_count = 0;
-    if (sq.tap_count >= 4) { memmove(sq.taps, sq.taps + 1, 3 * sizeof sq.taps[0]); sq.tap_count = 3; }
-    sq.taps[sq.tap_count++] = now;
-    if (sq.tap_count < 2) return;
-    uint32_t interval = (now - sq.taps[0]) / (sq.tap_count - 1U);
-    if (interval) sq_tempo((60000U + interval / 2U) / interval);
-}
-static void sq_reset(void)
-{
-    sq_run(0);                              /* releases sequenced notes, 0xFC, all tracks to step 0 */
-    seq_stop(sq_emit);                      /* stopped already: rewinds, sends nothing */
-    sq_live_all_off();
-    /* All Notes Off on every track's channel, both ports. */
-    uint16_t channels = 0;
-    for (unsigned t = 0; t < SEQ_TRACKS; ++t) channels |= (uint16_t)(1U << seq_track(t)->channel);
-    for (unsigned c = 0; c < 16; ++c) if (channels & (1U << c)) sq_send3(SEQ_PORTS_ALL, 0xb0U | c, 123, 0);
-    sq_page(0);
-}
-/* SHIFT + key: the printed key function. */
-static void sq_key_function(unsigned key)
-{
-    uint32_t now = fm1_millis();
-    if (key == SQ_KEY_TAP) sq_tap(now);
-    else if (key == SQ_KEY_TEMPO_UP || key == SQ_KEY_TEMPO_DOWN) {
-        sq_tempo(seqadv_clock.bpm + (key == SQ_KEY_TEMPO_UP ? 1U : -1U));
-        sq.repeat_key = (uint8_t)key; sq.repeat_at = now + 400U;
-    } else if (key == SQ_KEY_SWING_UP || key == SQ_KEY_SWING_DOWN)
-        seq_set_swing((unsigned)sq_clamp((int)seq_swing() + (key == SQ_KEY_SWING_UP ? 1 : -1), 0, SEQ_SWINGS - 1));
-    else if (key == SQ_KEY_GATE_UP || key == SQ_KEY_GATE_DOWN) sq_gate_step(key == SQ_KEY_GATE_UP ? 1 : -1);
-    else if (key >= SQ_KEY_RATE && key < SQ_KEY_RATE + 8U) (void)seq_set_rate(sq.track, sq_rates[key - SQ_KEY_RATE]);
-    else if (key == SQ_KEY_RESET) sq_reset();
-    /* UP .. LATCH (arp), PRE1-8 and the scale roots: no function yet. */
-}
-
-static void sq_key(unsigned id, int value)
-{
-    if (!value) {
-        if (sq.repeat_key == id) sq.repeat_key = SQ_NONE;
-        sq_live(id, 0);
-        return;
-    }
-    if (sq.shift) { sq_key_function(id); return; }
-    if (sq.para_held) {                     /* PARA + CHN 1..16 */
-        if (id < 16) seq_set_channel(sq.track, id);
-        return;
-    }
-    int note = SQ_KEY_BASE + 12 * sq.octave + (int)id;
-    if (note >= 0 && note <= 127) {
-        /* A new chord starts when no other key is held. */
-        unsigned first = !sq.live_down, known = 0;
-        if (first) sq.last_count = 0;
-        for (unsigned i = 0; i < sq.last_count; ++i) known |= sq.last[i] == note;
-        if (!known && sq.last_count < SEQ_NOTES) sq.last[sq.last_count++] = (uint8_t)note;
-        if (sq.pads == SQ_PADS_STEP && (sq.pad_held != SQ_NONE || sq.sticky)) {
-            /* Held pad: the first key replaces, further keys add while the
-             * pad is held. Selected step (SHIFT + pad): each new chord
-             * replaces, keys held together add. */
-            unsigned step = sq.pad_held != SQ_NONE ? sq.page * 16U + sq.pad_held : sq.selected;
-            unsigned replace = sq.pad_held != SQ_NONE ? !sq.pad_keyed : first;
-            if (replace) {
-                uint8_t n = (uint8_t)note;
-                (void)seq_step_set(sq.track, step, &n, 1, (unsigned)value, seq_step(sq.track, step)->gate);
-                sq.pad_keyed = 1;
-            } else (void)seq_step_add_note(sq.track, step, (unsigned)note);
-            sq.selected = (uint8_t)step;
-        }
-    }
-    sq_live(id, (unsigned)value);
-}
-
-static void sq_pad(unsigned id, int value)
-{
-    if (!value) {
-        if (sq.pad_held == id) sq.pad_held = SQ_NONE;
-        sq_pad_live(id, 0);
-        return;
-    }
-    unsigned row = id / 8U, column = id % 8U;
-    if (sq.pads == SQ_PADS_STEP) {
-        unsigned step = sq.page * 16U + id;
-        if (step >= seq_track(sq.track)->length) return;
-        if (sq.shift) { sq.selected = (uint8_t)step; sq.sticky = 1; sq.pad_held = SQ_NONE; return; }
-        if (seq_step(sq.track, step)->count) seq_step_clear(sq.track, step);
-        else (void)seq_step_set(sq.track, step, sq.last, sq.last_count, SEQ_DEFAULT_VELOCITY, sq.gate);
-        sq.selected = (uint8_t)step; sq.sticky = 0; sq.pad_held = (uint8_t)id; sq.pad_keyed = 0;
-    } else if (sq.pads == SQ_PADS_PLAY && !sq.shift) {
-        sq_pad_live(id, (unsigned)value);
-    } else if (sq.layout == SQ_LAYOUT_SIXTEEN && sq.pads == SQ_PADS_TRACK) {
-        if (sq.shift) sq_mute_toggle(id); else sq_select(id);
-    } else {                                /* rows: top selects, bottom mutes */
-        unsigned track = sq.bank * 8U + column;
-        if (row == 0) sq_select(track); else sq_mute_toggle(track);
-    }
-}
-
-static void sq_button(unsigned id, int value)
-{
-    if (id == SQ_BTN_PARA) sq.para_held = value != 0;
-    if (!value) return;
-    switch (id) {
-    case SQ_BTN_PLAY: sq_run(!seqadv_clock.running); break;
-    case SQ_BTN_REC: sq.rec = !sq.rec; break;
-    case SQ_BTN_SEQ:
-        if (sq.pads == SQ_PADS_STEP && sq.screen == SQ_SCREEN_STEPS) { sq.pads = SQ_PADS_TRACK; sq.screen = SQ_SCREEN_TRACK; }
-        else { sq.pads = SQ_PADS_STEP; sq.screen = SQ_SCREEN_STEPS; }
-        sq.sticky = 0; sq.pad_held = SQ_NONE;
-        break;
-    /* One mode at a time (hardware test 2026-11-28): PARA is the home mode,
-     * TRACK screen with the track pads; it also leaves SEQ and PATCH. */
-    case SQ_BTN_PARA:
-        sq.pads = SQ_PADS_TRACK; sq.screen = SQ_SCREEN_TRACK;
-        sq.sticky = 0; sq.pad_held = SQ_NONE;
-        break;
-    case SQ_BTN_PATCH:
-        sq.pads = sq.pads == SQ_PADS_PLAY ? SQ_PADS_TRACK : SQ_PADS_PLAY;
-        sq.screen = SQ_SCREEN_TRACK;
-        sq.sticky = 0; sq.pad_held = SQ_NONE;
-        break;
-    case SQ_BTN_GLOBE: {
-        unsigned target = sq.shift ? SQ_SCREEN_DIAG : SQ_SCREEN_MENU;
-        if (sq.screen == target) sq.screen = sq.menu_return;
-        else {
-            if (sq.screen != SQ_SCREEN_MENU && sq.screen != SQ_SCREEN_DIAG) sq.menu_return = sq.screen;
-            sq.screen = (uint8_t)target;
-        }
-        break; }
-    case SQ_BTN_FADER_BANK: sq_select((sq.bank ^ 1U) * 8U + sq.track % 8U); break;
-    case SQ_BTN_LEFT: case SQ_BTN_RIGHT: {
-        int delta = id == SQ_BTN_RIGHT ? 1 : -1;
-        if (sq.shift) sq_select((sq.track + SEQ_TRACKS + (unsigned)delta) % SEQ_TRACKS);
-        else if (sq.screen == SQ_SCREEN_MENU) sq.menu_item = (uint8_t)sq_clamp((int)sq.menu_item + delta, 0, SQ_MENU_ITEMS - 1);
-        else sq_page((int)sq.page + delta);
-        break; }
-    case SQ_BTN_OCT_DOWN: case SQ_BTN_OCT_UP:
-        sq.octave = (int8_t)sq_clamp(sq.octave + (id == SQ_BTN_OCT_UP ? 1 : -1), -3, 3);
-        break;
-    default: break;                         /* ARP, NOTE REPEAT, SCALE, CHORD, FX, BT: reserved */
-    }
-}
-
-/* Pad LED frame mode (app/board/panel.c, DIAG LED view). */
-static unsigned sq_led_mode_now;
-static void sq_led_mode(int delta)
-{
-    sq_led_mode_now = (sq_led_mode_now + SMK37_RGB_MODES + (delta > 0 ? 1U : SMK37_RGB_MODES - 1U)) % SMK37_RGB_MODES;
-#ifndef FM1_OPEN_WEB
-    smk37_rgb_mode(sq_led_mode_now);
-#endif
-}
-static void sq_encoder(unsigned id, int delta)
-{
-    if (sq.shift && id == 0) {              /* SHIFT + K1: swing */
-        seq_set_swing((unsigned)sq_clamp((int)seq_swing() + delta, 0, SEQ_SWINGS - 1));
-        return;
-    }
-    unsigned t = sq.track;
-    if (sq.screen == SQ_SCREEN_DIAG) {      /* K1: timing / LED view. K2: LED mode */
-        if (id == 0) sq.diag_page = (uint8_t)(delta > 0);
-        else if (id == 1 && sq.diag_page) sq_led_mode(delta);
-        return;
-    }
-    if (sq.screen == SQ_SCREEN_MENU) {
-        if (id == 0) sq.menu_item = (uint8_t)sq_clamp((int)sq.menu_item + delta, 0, SQ_MENU_ITEMS - 1);
-        else if (id == 1) sq_menu_change(delta);
-    } else if (sq.screen == SQ_SCREEN_STEPS) {
-        const struct seq_step *s = seq_step(t, sq.selected);
-        if (id == 0) sq_tempo((unsigned)sq_clamp((int)seqadv_clock.bpm + delta, 30, 300));
-        else if (id == 1) seq_set_length(t, (unsigned)sq_clamp((int)seq_track(t)->length + delta, 1, SEQ_STEPS));
-        else if (id == 2) seq_step_gate(t, sq.selected, (unsigned)sq_clamp((int)s->gate + delta, 1, SEQ_GATE_MAX));
-        else if (id == 3) seq_step_velocity(t, sq.selected, (unsigned)sq_clamp((int)s->velocity + delta, 1, 127));
-    } else if (sq.screen == SQ_SCREEN_TRACK && id < SQ_KNOBS) {
-        unsigned index = sq.knob_bank * SQ_KNOBS + id;
-        sq_control_value(index, sq_map[t][index].value + delta, 1);
-    }
-}
-
-/* Every panel event, from smk37_control_event (app/smk37_controls.c). */
-void seqadv_event(unsigned kind, unsigned id, int value)
-{
-    if (!sq.active) return;
-    sq.kind = (uint8_t)kind; sq.id = (uint8_t)id; sq.value = (int16_t)value; ++sq.events;
-    if (kind == SMK37_BUTTON && id == SQ_BTN_KNOB_BANK) {
-        /* Tap: next knob bank. Held longer, or used with another control: SHIFT. */
-        uint32_t now = fm1_millis();
-        if (value) { sq.shift = 1; sq.shift_used = 0; sq.shift_since = now; }
-        else {
-            if (sq.shift && !sq.shift_used && now - sq.shift_since < SQ_SHIFT_TAP_MS)
-                sq.knob_bank = (uint8_t)((sq.knob_bank + 1U) % SQ_KNOB_BANKS);
-            sq.shift = 0;
-        }
-        return;
-    }
-    if (sq.shift && value) sq.shift_used = 1;
-    if (kind == SMK37_KEY && id < SQ_KEYS) sq_key(id, value);
-    else if (kind == SMK37_PAD && id < SQ_PADS) sq_pad(id, value);
-    else if (kind == SMK37_BUTTON) sq_button(id, value);
-    else if (kind == SMK37_ENCODER && value) sq_encoder(id, value);
-    else if (kind == SMK37_FADER && id < SQ_FADERS) {
-        /* The scanner reports every fader once at start-up: take that as
-         * the position, send nothing. Afterwards: absolute CC (no pickup). */
-        unsigned known = sq.faders_known & (1U << id);
-        sq.faders_known |= (uint8_t)(1U << id);
-        sq_control_value(SQ_KNOB_BANKS * SQ_KNOBS + id, value, known != 0);
-    }                                       /* pitch/mod wheels, pedal, pressure: ignored */
-}
-
-/* ---- Pads and button LEDs ---- */
-static uint32_t sq_level(uint32_t rgb, unsigned level)     /* level 0..256 */
-{
-    return (((rgb >> 16 & 255U) * level >> 8) << 16) | (((rgb >> 8 & 255U) * level >> 8) << 8) | ((rgb & 255U) * level >> 8);
-}
-static unsigned sq_blink(void) { return fm1_millis() / 250U & 1U; }
-static uint32_t sq_track_pad(unsigned track, int selector)
-{
-    uint32_t c = sq_colours[seq_track(track)->colour & 15U];
-    if (selector) return sq_level(c, track == sq.track ? 96 : 14);
-    if (seq_mute_pending(track)) return sq_level(c, sq_blink() ? 48 : 8);
-    return sq_level(c, seq_muted(track) ? 8 : 48);
-}
-/* Pad colours (smk37_pad_color, app/board/panel.c; sent only on change). */
-uint32_t seqadv_pad_color(unsigned pad)
-{
-    if (pad >= SQ_PADS) return 0;
-    const struct seq_track *t = seq_track(sq.track);
-    uint32_t c = sq_colours[t->colour & 15U];
-    unsigned row = pad / 8U, column = pad % 8U;
-    if (sq.pads == SQ_PADS_STEP) {
-        unsigned step = sq.page * 16U + pad;
-        if (step >= t->length) return 0;
-        if (seq_running() && step == seq_position(sq.track)) return 0x303030;
-        if (sq.sticky && step == sq.selected) return 0x300404;
-        return t->step[step].count ? sq_level(c, 48) : 0x040404;
-    }
-    if (sq.pads == SQ_PADS_PLAY && !sq.shift)
-        return sq.pad_note[pad] != SQ_NONE ? 0x303030 : sq_level(c, row ? 40 : 20);
-    if (sq.layout == SQ_LAYOUT_SIXTEEN && sq.pads == SQ_PADS_TRACK)
-        return sq.shift ? sq_track_pad(pad, 0) : sq_track_pad(pad, 1);
-    return sq_track_pad(sq.bank * 8U + column, row == 0);
-}
-static void sq_leds(void)
-{
-    uint32_t want = 0;
-    if (seqadv_clock.running) want |= 1U << SQ_LED_PLAY;
-    if (sq.rec) want |= 1U << SQ_LED_REC;
-    if (sq.pads == SQ_PADS_STEP) want |= 1U << SQ_LED_SEQ;
-    if (sq.pads == SQ_PADS_PLAY) want |= 1U << SQ_LED_PATCH;
-    if (sq.screen == SQ_SCREEN_TRACK && sq.pads == SQ_PADS_TRACK) want |= 1U << SQ_LED_PARA;
-    if (sq.screen == SQ_SCREEN_MENU) want |= 1U << SQ_LED_GLOBE;
-    uint32_t changed = sq.leds == ~0U ? 0x3fffU : want ^ sq.leds;     /* ~0: not written yet */
-    for (unsigned i = 0; i < 14; ++i)
-        if (changed & (1U << i)) fm1_led_set(i, (want >> i) & 1U);
-    sq.leds = want;
-}
-/* Simulator pad labels (web/engine/Simulator.c): the browser panel shows
- * no pad colours, so it shows what each pad does. */
-void seqadv_pad_label(unsigned pad, char out[8]);
 
 /* ---- Text helpers ---- */
 static char *sq_put(char *out, const char *s) { while (*s) *out++ = *s++; *out = 0; return out; }
@@ -646,9 +358,9 @@ static char *sq_drum_name(char *out, unsigned note)
         if (drums[i].note == note) return sq_put(out, drums[i].name);
     return sq_number(out, note, 1);
 }
-static char *sq_step_note(char *out, const struct seq_track *t, unsigned note)
+static char *sq_step_note(char *out, unsigned note)
 {
-    return (t->flags & SEQ_FLAG_DRUM) ? sq_drum_name(out, note) : sq_note_name(out, note);
+    return sq_is_drum() ? sq_drum_name(out, note) : sq_note_name(out, note);
 }
 static char *sq_rate_name(char *out, unsigned rate)
 {
@@ -659,413 +371,826 @@ static char *sq_rate_name(char *out, unsigned rate)
         }
     return sq_put(out, "?");
 }
-static const char *sq_ports_name(unsigned ports)
+
+/* ---- Messages ---- one large card at the bottom of the screen */
+static void sq_toast(const char *name, const char *value, int bar /* 0..127 or -1 */)
 {
-    return ports == SEQ_PORTS_ALL ? "DIN+USB" : ports == SEQ_PORT_DIN ? "DIN" : ports == SEQ_PORT_USB ? "USB" : "OFF";
+    unsigned i = 0;
+    for (; i < sizeof sq.toast_name - 1 && name[i]; ++i) sq.toast_name[i] = name[i];
+    sq.toast_name[i] = 0;
+    for (i = 0; i < sizeof sq.toast_value - 1 && value[i]; ++i) sq.toast_value[i] = value[i];
+    sq.toast_value[i] = 0;
+    sq.toast_bar = (int16_t)bar; sq.toast_until = fm1_millis() + 1200U;
+    if (!sq.toast_until) sq.toast_until = 1;
+}
+static void sq_toast_number(const char *name, int value, int bar)
+{ char s[14]; sq_number(s, value, 1); sq_toast(name, s, bar); }
+
+/* ---- Saving ---- the project = sq_project, then the engine's stream */
+static uint32_t sq_stream_at, sq_load_at;
+static int sq_stream_read(uint8_t *data, unsigned room)
+{
+    if (sq_stream_at < sizeof pr) {
+        unsigned n = sizeof pr - sq_stream_at < room ? (unsigned)(sizeof pr - sq_stream_at) : room;
+        memcpy(data, (const uint8_t *)&pr + sq_stream_at, n);
+        sq_stream_at += n;
+        return (int)n;
+    }
+    return seq_save_read(data, room);
+}
+static int sq_stream_write(const uint8_t *data, unsigned bytes)
+{
+    if (sq_load_at < sizeof pr) {
+        unsigned n = sizeof pr - sq_load_at < bytes ? (unsigned)(sizeof pr - sq_load_at) : bytes;
+        memcpy((uint8_t *)&pr + sq_load_at, data, n);
+        sq_load_at += n; data += n; bytes -= n;
+    }
+    return bytes ? seq_load_write(data, bytes) : 0;
+}
+static uint32_t sq_project_check(void) { return signature(5381U, &pr, sizeof pr); }
+static const struct store_flash sq_flash = {
+    /* The SDK's size_t is 32 bit on the device and in the simulator. */
+    (int (*)(uint32_t, void *, uint32_t))fm1_flash_read,
+    (int (*)(uint32_t, const void *, uint32_t))fm1_flash_write, fm1_flash_erase };
+_Static_assert(sizeof(size_t) == sizeof(uint32_t), "flash callbacks");
+static void sq_save(unsigned slot)
+{
+    if (!sq.store_ok) { sq_toast("SAVE", "NO STORAGE", -1); return; }
+    sq.save_wanted = 1; sq.save_slot = (uint8_t)slot;
+    if (sq_playing()) sq_toast("SAVE", "AFTER STOP", -1);
+}
+/* Every frame: autosave of the work, and one slice of a running save. */
+static void sq_save_poll(uint32_t now)
+{
+    static uint32_t looked;
+    if (now - looked >= 500U) {             /* what is on the panel differs from what is stored? */
+        looked = now;
+        unsigned dirty = seq_revision() != sq.saved_revision || sq_project_check() != sq.saved_check;
+        if (dirty && !sq.dirty) sq.dirty_since = now;
+        sq.dirty = (uint8_t)dirty;
+    }
+    if (!sq.store_ok || sq_playing() || seqadv_clock.running) { sq.dirty_since = now; return; }
+    if (sq.saving) {
+        int r = store_save_step();
+        if (r == 1) return;
+        sq.saving = 0;
+        if (sq.save_slot != SQ_WORK_SLOT || r) sq_toast(r ? "SAVE" : "SAVED", r ? "FAILED" : store_name(sq.save_slot), -1);
+        if (r) sq.saved_revision = ~seq_revision();
+        return;
+    }
+    unsigned automatic = sq.dirty && now - sq.dirty_since >= SQ_AUTOSAVE_MS;
+    if (!sq.save_wanted && !automatic) return;
+    unsigned slot = sq.save_wanted ? sq.save_slot : SQ_WORK_SLOT;
+    char name[STORE_NAME + 1], *p = sq_put(name, "PROJECT ");
+    if (slot == SQ_WORK_SLOT) sq_put(name, "WORK"); else sq_number(p, slot + 1L, 2);
+    sq.saved_revision = seq_revision(); sq.saved_check = sq_project_check();
+    sq_stream_at = 0; seq_save_begin();
+    struct store_stream stream = {(uint32_t)sizeof pr + seq_save_size(), sq_stream_read};
+    int r = store_save_begin(slot, name, &stream);
+    if (r) { sq_toast("SAVE", r == -2 ? "STORAGE FULL" : "FAILED", -1); sq.dirty_since = now + 60000U; }
+    else { sq.saving = 1; sq.save_slot = (uint8_t)slot; }
+    sq.save_wanted = 0;
 }
 
-void seqadv_pad_label(unsigned pad, char out[8])
+static void sq_apply_sense(void)
 {
-    memset(out, 0, 8);
-    if (pad >= SQ_PADS) return;
-    char text[16] = {0}, *p = text;
-    const struct seq_track *t = seq_track(sq.track);
-    unsigned row = pad / 8U, column = pad % 8U, track = sq.bank * 8U + column;
-    if (sq.pads == SQ_PADS_STEP) {
-        unsigned step = sq.page * 16U + pad;
-        if (step < t->length) {
-            p = sq_number(p, step + 1L, 1);
-            p = sq_put(p, seq_running() && step == seq_position(sq.track) ? ">" : t->step[step].count ? "*" : "");
-            if (sq.sticky && step == sq.selected) sq_put(p, "!");
+#ifndef FM1_OPEN_WEB
+    smk37_pad_sense(pr.pad_sense);
+#endif
+}
+/* Project settings -> modules, after a load or a change of them. */
+static void sq_apply(void)
+{
+    struct play_arp arp = {sq.arp_on, pr.arp_mode, pr.arp_rate, pr.arp_octaves, pr.arp_gate, pr.arp_latch};
+    play_set_arp(&arp);
+    play_set_scale(sq.scale_on ? pr.scale : PLAY_SCALE_OFF, pr.root);
+    play_set_chord(sq.chord_on ? pr.chord : PLAY_CHORD_OFF);
+    unsigned drums = 0;
+    for (unsigned t = 0; t < SEQ_TRACKS; ++t) drums |= (seq_track(t)->flags & SEQ_FLAG_DRUM ? 1U : 0U) << t;
+    play_set_drum_tracks(drums);
+    play_set_repeat(sq.repeat_on ? pr.repeat_rate : 0, 50);
+}
+static void sq_template(unsigned track, unsigned id)
+{
+    pr.template_id[track] = (uint8_t)id;
+    for (unsigned c = 0; c < SQ_CONTROLS; ++c) {
+        struct sq_control *m = &pr.map[track][c];
+        const char *label = sq_templates[id].control[c].label;
+        m->cc = id == SQ_TEMPLATE_NONE ? SQ_CC_NONE : sq_templates[id].control[c].cc;
+        if (c < SQ_SLOT_FADER) m->value = 64;
+        memset(m->label, 0, sizeof m->label);
+        if (id == SQ_TEMPLATE_NONE) m->label[0] = '-';
+        else if (*label) for (unsigned i = 0; i < SQ_LABEL && label[i]; ++i) m->label[i] = label[i];
+        else { char s[12], *p = sq_put(s, "CC "); sq_number(p, m->cc, 1); memcpy(m->label, s, strlen(s)); }
+    }
+}
+static void sq_project_defaults(void)
+{
+    memset(&pr, 0, sizeof pr);
+    pr.version = SQ_PROJECT_VERSION; pr.count_in = 1; pr.key_curve = pr.pad_curve = VEL_LINEAR;
+    pr.key_fixed = pr.pad_fixed = 100; pr.pad_sense = 2; pr.transpose_latch = 1; pr.gate = 12;
+    pr.arp_rate = 24; pr.arp_octaves = 1; pr.arp_gate = 50; pr.repeat_rate = 24;
+    pr.scale = PLAY_SCALE_MINOR; pr.chord = PLAY_CHORD_TRIAD;
+    static const uint8_t ids[8] = {SQ_TEMPLATE_S1, SQ_TEMPLATE_S1, SQ_TEMPLATE_NONE, SQ_TEMPLATE_NONE,
+                                   SQ_TEMPLATE_GENERIC, SQ_TEMPLATE_P6_GRAN, SQ_TEMPLATE_GENERIC, SQ_TEMPLATE_GENERIC};
+    for (unsigned t = 0; t < SEQ_TRACKS; ++t) sq_template(t, t < 8 ? ids[t] : SQ_TEMPLATE_GENERIC);
+    sq_tempo(120);
+}
+/* A stored block is data from outside: bring every field into range. */
+static int sq_project_valid(void)
+{
+    if (pr.version != SQ_PROJECT_VERSION) return 0;
+#define LIMIT(field, low, high) pr.field = (uint8_t)sq_clamp(pr.field, low, high)
+    LIMIT(count_in, 0, 2); LIMIT(click, 0, SEQ_TRACKS); LIMIT(key_curve, 0, VEL_CURVES - 1); LIMIT(pad_curve, 0, VEL_CURVES - 1);
+    LIMIT(key_fixed, 1, 127); LIMIT(pad_fixed, 1, 127); LIMIT(pad_sense, 1, 4); LIMIT(key_lock, 0, SEQ_TRACKS);
+    LIMIT(pressure, 0, 1); LIMIT(fader_jump, 0, 1); LIMIT(transpose_latch, 0, 1); LIMIT(clock_in, 0, 2); LIMIT(pad_layout, 0, 1);
+    LIMIT(gate, 1, 255); LIMIT(slot, 0, SQ_PROJECTS - 1); LIMIT(arp_mode, 0, PLAY_ARP_MODES - 1);
+    LIMIT(arp_octaves, 1, 4); LIMIT(arp_gate, 5, 100); LIMIT(arp_latch, 0, 1); LIMIT(scale, 1, PLAY_SCALES - 1);
+    LIMIT(root, 0, 11); LIMIT(chord, 1, PLAY_CHORDS - 1);
+#undef LIMIT
+    unsigned arp = 0, repeat = 0;
+    for (unsigned i = 0; i < 8; ++i) { arp |= sq_rates[i] == pr.arp_rate; repeat |= sq_rates[i] == pr.repeat_rate; }
+    if (!arp) pr.arp_rate = 24;
+    if (!repeat) pr.repeat_rate = 24;
+    for (unsigned t = 0; t < SEQ_TRACKS; ++t) {
+        if (pr.template_id[t] >= SQ_TEMPLATES) pr.template_id[t] = SQ_TEMPLATE_GENERIC;
+        for (unsigned c = 0; c < SQ_CONTROLS; ++c) {
+            struct sq_control *m = &pr.map[t][c];
+            if (m->cc > 127) m->cc = SQ_CC_NONE;
+            m->value &= 127U;
+            for (unsigned i = 0; i < SQ_LABEL; ++i) if (m->label[i] && (m->label[i] < ' ' || m->label[i] > '~')) m->label[i] = '_';
         }
-    } else if (sq.pads == SQ_PADS_PLAY && !sq.shift) sq_step_note(p, t, sq_pad_play_note(pad));
-    else {
-        int select = row == 0;
-        if (sq.layout == SQ_LAYOUT_SIXTEEN && sq.pads == SQ_PADS_TRACK) { track = pad; select = !sq.shift; }
-        p = sq_put(p, select ? "T" : "M"); p = sq_number(p, track + 1L, 1);
-        if (select) sq_put(p, track == sq.track ? "*" : "");
-        else sq_put(p, seq_mute_pending(track) ? " Q" : seq_muted(track) ? " OFF" : " ON");
     }
-    memcpy(out, text, 7);
+    return 1;
+}
+static void sq_all_off(void)
+{
+    play_release_all();
+    if (sq.bend_active) { sq_bend(sq.bend_track, 64); sq.bend_active = 0; }
+    if (sq.sustain) { sq_send((unsigned)sq.sustain - 1U, 0xb0, 64, 0); sq.sustain = 0; }
+}
+static void sq_track_reset(void)
+{
+    sq.pads_down = 0; sq.page = 0; sq.step = 0; sq.lane = 0; sq.fader_live = 0; sq.song = 0;
+}
+static int sq_load(unsigned slot)
+{
+    sq_stop(); sq_all_off();
+    seqadv_clock.running = 0;
+    if (sq.saving) { store_save_cancel(); sq.saving = 0; }
+    sq_load_at = 0; seq_load_begin();
+    int r = store_load(slot, sq_stream_write);
+    int ended = seq_load_end();
+    if (!r && (ended || sq_load_at != sizeof pr || !sq_project_valid())) r = -3;
+    if (r) { seq_init(); sq_project_defaults(); }
+    sq_tempo(pr.bpm_low | pr.bpm_high << 8);
+    sq_apply(); sq_apply_sense(); sq_track_reset();
+    sq.saved_revision = seq_revision(); sq.saved_check = sq_project_check(); sq.dirty = 0;
+    return r;
+}
+/* Once at start-up, from groove_screen_init. */
+static void sq_boot(void)
+{
+    seq_set_out(&sq_out);
+    seq_init();
+    play_init(sq_play_out);
+    sq_project_defaults();
+    sq.hold = SQ_NONE; sq.repeat_key = SQ_NONE; sq.leds = ~0U; sq.window_start = fm1_millis();
+    sq.last[0] = 60; sq.last_count = 1; sq.last_velocity = 100;
+    sq.store_ok = fm1_flash_size() >= STORE_BYTES && store_open(&sq_flash) == 0;
+    if (sq.store_ok && store_used(SQ_WORK_SLOT)) (void)sq_load(SQ_WORK_SLOT);
+    else { sq_apply(); sq_apply_sense(); sq.saved_revision = seq_revision(); sq.saved_check = sq_project_check(); }
+    sq.active = 1;
+}
+/* The scanner lost events: releases may be among them. */
+void seqadv_panic(void)
+{
+    sq_all_off();
+    sq.shift = 0; sq.hold = SQ_NONE; sq.pads_down = 0; sq.keys_down = 0; sq.repeat_key = SQ_NONE;
+    seq_erase(sq.track, -1, 0);
 }
 
-/* ---- Screens ---- */
-#define SQ_RGB(c) ((uint16_t)((((c) >> 8) & 0xf800U) | (((c) >> 5) & 0x07e0U) | (((c) >> 3) & 0x001fU)))
-enum {
-    SQ_HEADER = SQ_RGB(0x15161a), SQ_WHITE = 0xffff, SQ_GREY = SQ_RGB(0x999999), SQ_LABEL_GREY = SQ_RGB(0x888888),
-    SQ_LIGHT = SQ_RGB(0xcccccc), SQ_LINE = SQ_RGB(0x333333), SQ_DARK = SQ_RGB(0x222222), SQ_EMPTY = SQ_RGB(0x444444),
-    SQ_FAINT = SQ_RGB(0x666666), SQ_FOOT = SQ_RGB(0x111111), SQ_YELLOW = SQ_RGB(0xffd84a), SQ_CYAN = SQ_RGB(0x5fd7ff),
-    SQ_GREEN = SQ_RGB(0x59e36b), SQ_RED = SQ_RGB(0xff4040), SQ_AMBER = SQ_RGB(0xffb02e), SQ_STOPPED = SQ_RGB(0xbbbbbb),
-    SQ_SELECT = SQ_RGB(0x2a3340)
-};
-static uint16_t sq_565(uint32_t rgb) { return SQ_RGB(rgb); }
-static uint16_t sq_track_565(unsigned track, unsigned level) { return sq_565(sq_level(sq_colours[seq_track(track)->colour & 15U], level)); }
-static void sq_box(unsigned x, unsigned y, unsigned w, unsigned h, uint16_t c)
+/* ---- Actions ---- */
+static void sq_undo_mark(unsigned track) { if (!(sq.rec && seq_running())) (void)seq_undo_mark(track, seq_current(track < SEQ_TRACKS ? track : sq.track)); }
+static void sq_undo(void)
 {
-    paint_fill(x, y, w, 1, c); paint_fill(x, y + h - 1, w, 1, c);
-    paint_fill(x, y, 1, h, c); paint_fill(x + w - 1, y, 1, h, c);
+    if (sq.rec && seq_running()) { sq.rec = 0; }    /* ends the take first, so the undo is that take */
+    sq_toast("UNDO", seq_undo() ? "NOTHING" : "DONE", -1);
 }
-static void sq_text(unsigned x, unsigned y, const char *s, unsigned scale, uint16_t c, uint16_t back)
-{ text(x, y, s, scale, c, back); }
+static void sq_select(unsigned track)
+{
+    if (track >= SEQ_TRACKS || track == sq.track) return;
+    if (sq.sustain) { sq_send((unsigned)sq.sustain - 1U, 0xb0, 64, 0); sq.sustain = 0; }
+    seq_erase(sq.track, -1, 0);
+    sq.track = (uint8_t)track; sq.bank = (uint8_t)(track / 8U);
+    sq.pads_down = 0; sq.fader_live = 0; sq.lane = 0;
+    if (sq.page * 16U >= seq_pattern(track, sq_seq())->length) { sq.page = 0; sq.step = 0; }
+}
+static void sq_mute_toggle(unsigned track) { seq_mute(track, seq_mute_pending(track) ? seq_muted(track) : !seq_muted(track)); }
+static void sq_page(int page)
+{
+    int last = (seq_pattern(sq.track, sq_seq())->length - 1) / 16;
+    sq.page = (uint8_t)sq_clamp(page, 0, last);
+    sq.step = (uint8_t)(sq.page * 16U + sq.step % 16U); sq.pads_down = 0;
+    char s[14], *p = sq_number(s, sq.page + 1L, 1); p = sq_put(p, " OF "); sq_number(p, last + 1L, 1);
+    sq_toast("PAGE", s, -1);
+}
+static void sq_record(void)
+{
+    sq.rec = !sq.rec;
+    if (sq.rec) (void)seq_undo_mark(SEQ_TRACKS, sq_seq());  /* one take = one undo */
+    else if (sq.counting) sq_stop();
+}
+static void sq_panic_all(void)
+{
+    sq_stop(); sq_all_off(); seqadv_clock.running = 0;
+    uint16_t done = 0;
+    for (unsigned t = 0; t < SEQ_TRACKS; ++t) {
+        unsigned bit = 1U << seq_track(t)->channel;
+        if (done & bit) continue;
+        done |= (uint16_t)bit;
+        sq_send(t, 0xb0, 64, 0); sq_send(t, 0xb0, 123, 0); sq_bend(t, 64);
+    }
+    sq_toast("PANIC", "ALL OFF", -1);
+}
+static void sq_tap(uint32_t now)
+{
+    if (sq.tap_count && now - sq.taps[(sq.tap_count - 1U) & 3U] > 2000U) sq.tap_count = 0;
+    if (sq.tap_count >= 4) { memmove(sq.taps, sq.taps + 1, 3 * sizeof sq.taps[0]); sq.tap_count = 3; }
+    sq.taps[sq.tap_count++] = now;
+    if (sq.tap_count < 2) return;
+    uint32_t interval = (now - sq.taps[0]) / (sq.tap_count - 1U);
+    if (interval) sq_tempo((int)((60000U + interval / 2U) / interval));
+}
+static unsigned sq_index(const uint8_t *list, unsigned n, unsigned value)
+{ unsigned i = 0; while (i + 1 < n && list[i] != value) ++i; return i; }
+static unsigned sq_next(const uint8_t *list, unsigned n, unsigned value, int delta)
+{ return list[sq_clamp((int)sq_index(list, n, value) + delta, 0, (int)n - 1)]; }
 
-/* One signature slot per widget; see paint_changed in screen.c. */
-enum { W_BACK, W_TRANSPORT, W_BPM, W_POSITION, W_SWING, W_BANK, W_CHIP, W_TRACK = W_CHIP + 8, W_FOOTER,
-       W_KNOB_TITLE, W_KNOB, W_FADER_TITLE = W_KNOB + 8, W_FADER,
-       W_STEP_TITLE = W_FADER + 4, W_TILE, W_OVERVIEW_TITLE = W_TILE + 16, W_OVERVIEW, W_STEP_INFO = W_OVERVIEW + 8, W_STEP_HINT,
-       W_MENU_TITLE, W_MENU, W_MENU_HINT = W_MENU + SQ_MENU_ITEMS, W_DIAG, W_COUNT = W_DIAG + 12 };
-static uint32_t sq_slot[W_COUNT];
-static int sq_changed(unsigned widget, uint32_t sig) { return paint_changed(&sq_slot[widget], sig); }
-static uint32_t sq_sig_text(const char *s) { return signature(5381U, s, (unsigned)strlen(s)); }
+/* ---- Velocity ---- */
+static unsigned sq_curve(unsigned v, unsigned curve, unsigned fixed)
+{
+    v = v > 127U ? 127U : v ? v : 1U;
+    if (curve == VEL_FIXED) return fixed;
+    if (curve == VEL_SOFT) { unsigned x = v * 127U, r = 0; while ((r + 1U) * (r + 1U) <= x) ++r; return r; }
+    if (curve == VEL_HARD) { v = v * v / 127U; return v ? v : 1U; }
+    return v;
+}
 
-static void sq_draw_header(void)
-{
-    unsigned running = (unsigned)seq_running();
-    if (sq_changed(W_TRANSPORT, running | (unsigned)sq.rec << 1)) {
-        paint_fill(0, 0, 30, 22, SQ_HEADER);
-        if (running)
-            for (unsigned r = 0; r < 13; ++r) paint_fill(5, 4 + r, (r < 6 ? r : 12 - r) * 3 / 2 + 1, 1, SQ_GREEN);
-        else paint_fill(5, 5, 10, 10, SQ_STOPPED);
-        if (sq.rec) {
-            static const uint8_t width[9] = {3, 7, 9, 9, 9, 9, 9, 7, 3};
-            for (unsigned r = 0; r < 9; ++r) paint_fill(23U - width[r] / 2U, 6 + r, width[r], 1, SQ_RED);
-        }
-    }
-    unsigned bpm = seqadv_clock.bpm;
-    if (sq_changed(W_BPM, bpm)) {
-        char s[8];
-        paint_fill(30, 0, 60, 22, SQ_HEADER);
-        sq_number(s, bpm, 1);
-        sq_text(32, 4, s, 2, SQ_WHITE, SQ_HEADER);
-        sq_text(70, 11, "BPM", 1, SQ_LABEL_GREY, SQ_HEADER);
-    }
-    uint32_t ticks = seq_ticks();
-    unsigned bar = ticks / SEQ_BAR_TICKS % 99U + 1U, beat = ticks % SEQ_BAR_TICKS / SEQ_PPQN + 1U;
-    if (sq_changed(W_POSITION, bar << 4 | beat)) {
-        char s[8], *p = s;
-        paint_fill(90, 0, 56, 22, SQ_HEADER);
-        if (bar < 10) *p++ = ' ';
-        p = sq_number(p, bar, 1); *p++ = '.'; sq_number(p, beat, 1);
-        sq_text(92, 4, s, 2, SQ_CYAN, SQ_HEADER);
-    }
-    unsigned swing = seq_swing();
-    if (sq_changed(W_SWING, swing | (unsigned)sq.octave << 8 | (unsigned)sq.shift << 16)) {
-        char s[12], *p;
-        paint_fill(146, 0, 76, 22, SQ_HEADER);
-        if (swing) { p = sq_put(s, "SW"); p = sq_number(p, seq_swing_percent(swing), 1); sq_put(p, "%");
-                     sq_text(148, 3, s, 1, SQ_AMBER, SQ_HEADER); }
-        if (sq.octave) { p = sq_put(s, "OCT"); if (sq.octave > 0) *p++ = '+'; sq_number(p, sq.octave, 1);
-                         sq_text(148, 12, s, 1, SQ_LIGHT, SQ_HEADER); }
-        if (sq.shift) sq_text(190, 12, "SHIFT", 1, SQ_YELLOW, SQ_HEADER);
-    }
-    if (sq_changed(W_BANK, sq.bank)) {
-        paint_fill(222, 0, 18, 22, SQ_HEADER);
-        sq_text(224, 4, sq.bank ? "B" : "A", 2, SQ_WHITE, SQ_HEADER);
-    }
-    for (unsigned i = 0; i < 8; ++i) {
-        unsigned t = sq.bank * 8U + i, x = 1 + i * 30U;
-        unsigned muted = (unsigned)seq_muted(t), pending = (unsigned)seq_mute_pending(t);
-        unsigned outline = pending ? !muted ^ sq_blink() : muted;   /* queued: blink */
-        unsigned active = running && !muted && seq_track_sounding(t);
-        if (!sq_changed(W_CHIP + i, t | outline << 5 | (t == sq.track) << 6 | active << 7 | (unsigned)seq_track(t)->colour << 8))
-            continue;
-        uint16_t c = sq_track_565(t, 256);
-        char s[4]; sq_number(s, t + 1L, 1);
-        unsigned tx = x + (t + 1 > 9 ? 8U : 11U);
-        paint_fill(x, 24, 28, 18, BACK);
-        if (outline) { sq_box(x, 24, 28, 14, c); sq_text(tx, 28, s, 1, SQ_FAINT, BACK); }
-        else { uint16_t fill = sq_track_565(t, 90); paint_fill(x, 24, 28, 14, fill); sq_text(tx, 28, s, 1, SQ_WHITE, fill); }
-        if (t == sq.track) paint_fill(x, 39, 28, 3, SQ_WHITE);
-        if (active) paint_fill(x + 22, 27, 3, 3, SQ_WHITE);
-    }
-}
-static void sq_draw_track_line(void)
-{
-    const struct seq_track *t = seq_track(sq.track);
-    uint32_t sig = signature(sq.track, t->name, SEQ_NAME);
-    sig = signature(sig, &t->length, 7);    /* length .. pad_base */
-    if (!sq_changed(W_TRACK, sig)) return;
-    uint16_t c = sq_track_565(sq.track, 256);
-    char s[48], *p;
-    paint_fill(0, 44, 240, 34, BACK);
-    paint_fill(0, 44, 4, 30, c);
-    p = sq_put(s, "T"); sq_number(p, sq.track + 1L, 1);
-    sq_text(8, 46, s, 2, c, BACK);
-    sq_text(40, 46, t->name, 2, SQ_WHITE, BACK);
-    p = sq_put(s, "CH "); p = sq_number(p, t->channel + 1L, 2);
-    p = sq_put(p, "  "); p = sq_put(p, sq_ports_name(t->ports));
-    p = sq_put(p, "  "); p = sq_rate_name(p, t->rate);
-    p = sq_put(p, "  LEN "); p = sq_number(p, t->length, 1);
-    if (t->flags & SEQ_FLAG_DRUM) sq_put(p, "  DRUM");
-    sq_text(8, 66, s, 1, SQ_GREY, BACK);
-}
-static void sq_draw_footer(void)
-{
-    static const char *const pads[3] = {"TRACK", "STEP", "PLAY"};
-    char s[48], *p = sq_put(s, pads[sq.pads]);
-    p = sq_put(p, " PADS  ");
-    if (sq.screen == SQ_SCREEN_STEPS) sq_put(p, "< > PAGE  SH+PAD SELECT");
-    else if (sq.screen == SQ_SCREEN_MENU) sq_put(p, "GLOBE BACK");
-    else sq_put(p, sq.pads == SQ_PADS_STEP ? "SEQ STEPS  KB BANK" : "SEQ STEPS  PATCH PLAY");
-    if (!sq_changed(W_FOOTER, sq_sig_text(s))) return;
-    paint_fill(0, 229, 240, 11, SQ_FOOT);
-    sq_text(3, 231, s, 1, SQ_YELLOW, SQ_FOOT);
-}
-static void sq_label(char out[SQ_LABEL + 1], const struct sq_control *m)
-{
-    memcpy(out, m->label, SQ_LABEL); out[SQ_LABEL] = 0;
-}
-static void sq_draw_track_screen(void)
-{
-    unsigned t = sq.track, template_id = sq_map_template[t];
-    uint16_t c = sq_track_565(t, 256);
-    if (sq_changed(W_KNOB_TITLE, sq.knob_bank | template_id << 4)) {
-        char s[32], *p = sq_put(s, "KNOB BANK "); p = sq_number(p, sq.knob_bank + 1L, 1);
-        *p++ = ' '; sq_put(p, sq_templates[template_id].bank[sq.knob_bank]);
-        paint_fill(0, 80, 240, 12, BACK);
-        sq_text(8, 82, s, 1, SQ_CYAN, BACK);
-    }
-    for (unsigned i = 0; i < SQ_KNOBS; ++i) {
-        const struct sq_control *m = &sq_map[t][sq.knob_bank * SQ_KNOBS + i];
-        unsigned x = 4 + (i % 4U) * 59U, y = 94 + (i / 4U) * 40U;
-        if (!sq_changed(W_KNOB + i, signature(m->value | m->cc << 8 | (unsigned)sq_colours[t] << 16, m->label, SQ_LABEL))) continue;
-        char label[SQ_LABEL + 1], s[8];
-        sq_label(label, m);
-        paint_fill(x, y, 56, 37, BACK);
-        sq_box(x, y, 56, 37, SQ_LINE);
-        sq_text(x + 3, y + 3, label, 1, SQ_LIGHT, BACK);
-        sq_number(s, m->value, 1);
-        sq_text(x + 3, y + 14, s, 2, SQ_WHITE, BACK);
-        paint_fill(x + 3, y + 31, 50, 3, SQ_LINE);
-        paint_fill(x + 3, y + 31, 50U * m->value / 127U, 3, c);
-    }
-    if (sq_changed(W_FADER_TITLE, 1)) { paint_fill(0, 175, 240, 10, BACK); sq_text(8, 177, "FADERS", 1, SQ_CYAN, BACK); }
-    for (unsigned i = 0; i < SQ_FADERS; ++i) {
-        const struct sq_control *m = &sq_map[t][SQ_KNOB_BANKS * SQ_KNOBS + i];
-        unsigned y = 187 + i * 10U;
-        if (!sq_changed(W_FADER + i, signature(m->value | m->cc << 8 | (unsigned)sq_colours[t] << 16, m->label, SQ_LABEL))) continue;
-        char label[SQ_LABEL + 1], s[8];
-        sq_label(label, m);
-        paint_fill(0, y, 240, 9, BACK);
-        sq_text(8, y, label, 1, SQ_LIGHT, BACK);
-        paint_fill(70, y + 1, 130, 5, SQ_LINE);
-        paint_fill(70, y + 1, 130U * m->value / 127U, 5, c);
-        sq_number(s, m->value, 1);
-        sq_text(206, y, s, 1, SQ_WHITE, BACK);
-    }
-}
-static void sq_draw_steps_screen(void)
+/* ---- Menu ---- */
+enum { M_SYSTEM, M_CHANGE, M_MUTE, M_COUNT_IN, M_CLICK, M_KEY_VEL, M_KEY_FIX, M_PAD_VEL, M_PAD_FIX, M_PAD_SENSE, M_PRESSURE,
+       M_KEY_LOCK, M_FADERS, M_TRANSPOSE, M_LAYOUT, M_CLOCK_IN, M_CLOCK_DIN, M_CLOCK_USB, M_CLOCK_BLE,
+       M_INSTRUMENT, M_TYPE, M_PORTS, M_FOLLOW, M_PAD_BASE, M_COLOUR, M_COUNT };
+static void sq_menu_change(int delta)
 {
     unsigned t = sq.track;
-    const struct seq_track *k = seq_track(t);
-    unsigned running = (unsigned)seq_running(), here = running ? seq_position(t) : SQ_NONE;
-    uint32_t colour = sq_colours[k->colour & 15U];
-    if (sq_changed(W_STEP_TITLE, sq.page | (unsigned)sq.selected << 4 | (unsigned)sq.sticky << 12)) {
-        char s[24], *p = sq_put(s, "PAGE "); p = sq_number(p, sq.page + 1L, 1); sq_put(p, "/8");
-        paint_fill(0, 80, 240, 12, BACK);
-        sq_text(8, 82, s, 1, SQ_CYAN, BACK);
-        p = sq_put(s, "STEP "); p = sq_number(p, sq.selected + 1L, 1);
-        if (sq.sticky) sq_put(p, "  KEYS SET NOTES");
-        sq_text(70, 82, s, 1, sq.sticky ? SQ_RED : SQ_WHITE, BACK);
+#define STEP(value, low, high) sq_clamp((int)(value) + delta, low, high)
+    switch (sq.menu) {
+    case M_SYSTEM: seq_set_free(delta > 0); break;
+    case M_CHANGE: seq_set_change((unsigned)STEP(seq_change(), 0, SEQ_CHANGE_MODES - 1)); break;
+    case M_MUTE: seq_set_mute_quantise((unsigned)STEP(seq_mute_quantise(), 0, SEQ_MUTE_MODES - 1)); break;
+    case M_COUNT_IN: pr.count_in = (uint8_t)STEP(pr.count_in, 0, 2); break;
+    case M_CLICK: pr.click = (uint8_t)STEP(pr.click, 0, SEQ_TRACKS); break;
+    case M_KEY_VEL: pr.key_curve = (uint8_t)STEP(pr.key_curve, 0, VEL_CURVES - 1); break;
+    case M_KEY_FIX: pr.key_fixed = (uint8_t)STEP(pr.key_fixed, 1, 127); break;
+    case M_PAD_VEL: pr.pad_curve = (uint8_t)STEP(pr.pad_curve, 0, VEL_CURVES - 1); break;
+    case M_PAD_FIX: pr.pad_fixed = (uint8_t)STEP(pr.pad_fixed, 1, 127); break;
+    case M_PAD_SENSE: pr.pad_sense = (uint8_t)STEP(pr.pad_sense, 1, 4); sq_apply_sense(); break;
+    case M_PRESSURE: pr.pressure = delta > 0; break;
+    case M_KEY_LOCK: pr.key_lock = (uint8_t)STEP(pr.key_lock, 0, SEQ_TRACKS); break;
+    case M_FADERS: pr.fader_jump = delta > 0; break;
+    case M_TRANSPOSE: pr.transpose_latch = delta > 0; break;
+    case M_LAYOUT: pr.pad_layout = delta > 0; break;
+    case M_CLOCK_IN: {
+        unsigned next = (unsigned)STEP(pr.clock_in, 0, 2);
+        if (next == pr.clock_in) break;
+        sq_stop(); pr.clock_in = (uint8_t)next; if (!next) sq_tempo((int)seqadv_clock.bpm);
+        break; }
+    case M_CLOCK_DIN: case M_CLOCK_USB: case M_CLOCK_BLE: {
+        unsigned bit = 1U << (sq.menu - M_CLOCK_DIN), ports = seq_clock_ports(), next = delta > 0 ? ports | bit : ports & ~bit;
+        /* A receiver that loses its clock while playing gets its Stop now. */
+        if (next != ports && !(next & bit) && seq_running()) { const uint8_t stop = 0xfc; sq_emit(bit, &stop, 1); }
+        seq_set_clock_ports(next);
+        break; }
+    case M_INSTRUMENT: sq_template(t, (unsigned)STEP(pr.template_id[t], 0, SQ_TEMPLATES - 1)); sq.fader_live = 0; break;
+    case M_TYPE: play_release_all(); seq_set_drum(t, delta > 0); sq_apply(); break;
+    case M_PORTS: seq_set_ports(t, (unsigned)STEP(seq_track(t)->ports, 0, SEQ_PORTS_ALL)); break;
+    case M_FOLLOW: seq_set_transposed(t, delta > 0); break;
+    case M_PAD_BASE: seq_set_pad_base(t, (unsigned)STEP(seq_track(t)->pad_base, 0, 112)); break;
+    case M_COLOUR: seq_set_colour(t, (seq_track(t)->colour + 16U + (delta > 0 ? 1U : 15U)) & 15U); break;
+    default: break;
     }
-    for (unsigned i = 0; i < 16; ++i) {
-        unsigned s = sq.page * 16U + i, x = 4 + (i % 8U) * 29U, y = 94 + (i / 8U) * 34U;
-        const struct seq_step *st = &k->step[s];
-        unsigned beyond = s >= k->length, selected = s == sq.selected;
-        uint32_t sig = signature(s | beyond << 8 | (s == here) << 9 | selected << 10 | (k->flags & SEQ_FLAG_DRUM) << 11 | colour << 12, st, sizeof *st);
-        if (!sq_changed(W_TILE + i, sig)) continue;
-        char text_buffer[8];
-        paint_fill(x - 1, y - 1, 29, 33, BACK);
-        if (beyond) { sq_box(x, y, 27, 31, SQ_DARK); continue; }
-        uint16_t fill = BACK, number = SQ_FAINT;
-        if (st->count) { fill = sq_565(sq_level(colour, 90U + 166U * st->velocity / 127U)); paint_fill(x, y, 27, 31, fill); number = BACK; }
-        else sq_box(x, y, 27, 31, SQ_EMPTY);
-        if (s == here) sq_box(x - 1, y - 1, 29, 33, SQ_WHITE);
-        if (selected) { sq_box(x, y, 27, 31, SQ_RED); sq_box(x + 1, y + 1, 25, 29, SQ_RED); }
-        sq_number(text_buffer, s + 1L, 1);
-        sq_text(x + 3, y + 3, text_buffer, 1, number, fill);
-        if (st->count) { sq_step_note(text_buffer, k, st->note[0]); sq_text(x + 3, y + 21, text_buffer, 1, BACK, fill); }
-    }
-    if (sq_changed(W_OVERVIEW_TITLE, 1)) { paint_fill(0, 164, 240, 10, BACK); sq_text(8, 166, "OVERVIEW", 1, SQ_CYAN, BACK); }
-    uint16_t c = sq_565(colour);
-    for (unsigned p = 0; p < SQ_PAGES; ++p) {
-        uint32_t used = 0;
-        for (unsigned i = 0; i < 16; ++i) used |= (uint32_t)(k->step[p * 16U + i].count != 0) << i;
-        unsigned frame_x = 3 + p * 29U, mark = here / 16U == p ? here % 16U : 31U;
-        unsigned in_length = k->length > p * 16U ? k->length - p * 16U : 0;
-        if (!sq_changed(W_OVERVIEW + p, used | mark << 16 | (p == sq.page) << 21 | (in_length > 16 ? 16 : in_length) << 22 | (uint32_t)c << 27))
-            continue;
-        paint_fill(frame_x, 175, 29, 15, BACK);
-        sq_box(frame_x, 176, 28, 12, p == sq.page ? SQ_WHITE : SQ_DARK);
-        for (unsigned i = 0; i < 16 && i < in_length; ++i) {
-            unsigned x = frame_x + 1 + i * 7U / 4U;
-            if (used & (1U << i)) paint_fill(x, 178, 1, 8, c); else paint_fill(x, 184, 1, 2, SQ_EMPTY);
-        }
-        if (mark < 16) paint_fill(frame_x + 1 + mark * 7U / 4U, 175, 1, 14, SQ_WHITE);
-    }
-    const struct seq_step *st = &k->step[sq.selected];
-    if (sq_changed(W_STEP_INFO, signature(sq.selected | (k->flags & SEQ_FLAG_DRUM) << 8 | (unsigned)sq.gate << 16, st, sizeof *st))) {
-        char s[40], *p = s;
-        paint_fill(0, 194, 240, 22, BACK);
-        sq_text(8, 196, "NOTES", 1, SQ_LABEL_GREY, BACK);
-        if (!st->count) sq_put(s, "-");
-        for (unsigned n = 0; n < st->count; ++n) { if (n) *p++ = ' '; p = sq_step_note(p, k, st->note[n]); }
-        sq_text(60, 196, s, 1, SQ_WHITE, BACK);
-        sq_text(8, 207, "VEL", 1, SQ_LABEL_GREY, BACK);
-        sq_number(s, st->velocity, 1); sq_text(32, 207, s, 1, SQ_WHITE, BACK);
-        sq_text(60, 207, "GATE", 1, SQ_LABEL_GREY, BACK);
-        p = sq_number(s, st->gate, 1); p = sq_put(p, " "); p = sq_number(p, st->gate * 100L / SEQ_STEP_TICKS, 1); sq_put(p, "%");
-        sq_text(88, 207, s, 1, SQ_WHITE, BACK);
-        sq_text(150, 207, "NEW", 1, SQ_LABEL_GREY, BACK);
-        p = sq_number(s, sq.gate * 100L / SEQ_STEP_TICKS, 1); sq_put(p, "%");
-        sq_text(174, 207, s, 1, SQ_WHITE, BACK);
-    }
-    if (sq_changed(W_STEP_HINT, 1)) {
-        paint_fill(0, 216, 240, 10, BACK);
-        sq_text(8, 218, "K1 BPM K2 LEN K3 GATE K4 VEL", 1, SQ_FAINT, BACK);
-    }
-}
-static void sq_menu_value(char *out, unsigned item)
-{
-    static const char *const quantise[SEQ_MUTE_MODES] = {"INSTANT", "NEXT STEP", "NEXT BEAT", "NEXT BAR"};
-    const struct seq_track *t = seq_track(sq.track);
-    char *p;
-    switch (item) {
-    case SQ_MENU_QUANTISE: sq_put(out, quantise[seq_mute_quantise()]); break;
-    case SQ_MENU_SWING: p = sq_number(out, seq_swing_percent(seq_swing()), 1); sq_put(p, "%"); break;
-    case SQ_MENU_LAYOUT: sq_put(out, sq.layout ? "16 SEL+SH MUTE" : "8 SEL+8 MUTE"); break;
-    case SQ_MENU_CLOCK_DIN: sq_put(out, seq_clock_ports() & SEQ_PORT_DIN ? "ON" : "OFF"); break;
-    case SQ_MENU_CLOCK_USB: sq_put(out, seq_clock_ports() & SEQ_PORT_USB ? "ON" : "OFF"); break;
-    case SQ_MENU_PORTS: sq_put(out, sq_ports_name(t->ports)); break;
-    case SQ_MENU_TYPE: sq_put(out, t->flags & SEQ_FLAG_DRUM ? "DRUM" : "MELODIC"); break;
-    default: *out = 0; break;
-    }
-}
-static void sq_draw_menu_screen(void)
-{
-    static const char *const names[SQ_MENU_ITEMS] = {"MUTE QUANT", "SWING", "PAD LAYOUT", "CLOCK DIN", "CLOCK USB", "PORTS", "TYPE"};
-    if (sq_changed(W_MENU_TITLE, 1)) { paint_fill(0, 80, 240, 12, BACK); sq_text(8, 82, "GLOBAL MENU", 1, SQ_CYAN, BACK); }
-    for (unsigned i = 0; i < SQ_MENU_ITEMS; ++i) {
-        char value[24], name[24], *p = name;
-        sq_menu_value(value, i);
-        if (i >= SQ_MENU_PORTS) { *p++ = 'T'; p = sq_number(p, sq.track + 1L, 2); *p++ = ' '; }
-        sq_put(p, names[i]);
-        unsigned y = 98 + i * 15U, selected = i == sq.menu_item;
-        if (!sq_changed(W_MENU + i, signature(sq_sig_text(value) + selected, name, (unsigned)strlen(name)))) continue;
-        uint16_t back = selected ? SQ_SELECT : BACK;
-        paint_fill(0, y - 3, 240, 14, BACK);
-        paint_fill(4, y - 3, 232, 13, back);
-        sq_text(8, y, selected ? ">" : " ", 1, SQ_YELLOW, back);
-        sq_text(20, y, name, 1, SQ_LIGHT, back);
-        sq_text(130, y, value, 1, SQ_WHITE, back);
-    }
-    if (sq_changed(W_MENU_HINT, 1)) {
-        paint_fill(0, 206, 240, 20, BACK);
-        sq_text(8, 208, "K1 OR < > CHOOSE   K2 CHANGE", 1, SQ_FAINT, BACK);
-        sq_text(8, 218, "SHIFT+GLOBE: DIAGNOSTICS", 1, SQ_FAINT, BACK);
-    }
-}
-static void sq_text_diag(char text[12][48])
-{
-    static const char *const kinds[8] = {"BTN", "KEY", "PRS", "PAD", "ENC", "CMB", "PED", "FDR"};
-    char *p;
-    sq_put(text[0], "SEQADV DIAG  K1 LED");
-    p = sq_put(text[1], seqadv_clock.running ? "RUN  BPM " : "STOP BPM "); sq_number(p, (long)seqadv_clock.bpm, 1);
-    p = sq_put(text[2], "TICKS "); sq_number(p, (long)seqadv_clock.consumed, 1);
-    p = sq_put(text[3], "LATE MIN US "); sq_number(p, (long)sq.shown_late_min, 1);
-    p = sq_put(text[4], "LATE AVG US "); sq_number(p, (long)sq.shown_late_avg, 1);
-    p = sq_put(text[5], "LATE MAX US "); sq_number(p, (long)sq.shown_late_max, 1);
-    p = sq_put(text[6], "PEAK US "); sq_number(p, (long)(sq.late_peak / 24U), 1);
-    p = sq_put(text[7], "OVER 1MS "); sq_number(p, (long)sq.late_over, 1);
-    p = sq_put(text[8], "OUT "); p = sq_number(p, (long)sq.over_phase[0], 1);
-    p = sq_put(p, " RD "); p = sq_number(p, (long)sq.over_phase[1], 1);
-    p = sq_put(p, " DRW "); sq_number(p, (long)sq.over_phase[2], 1);
-    p = sq_put(text[9], "MAX RD "); p = sq_number(p, (long)(sq.phase_max[1] / 24U), 1);
-    p = sq_put(p, " DR "); sq_number(p, (long)(sq.phase_max[2] / 24U), 1);
-    p = sq_put(text[10], "LOST "); p = sq_number(p, (long)sq.overruns, 1);
-    p = sq_put(p, " ERR "); p = sq_number(p, (long)sq.errors, 1);
-    p = sq_put(p, " RT "); sq_number(p, (long)seqadv_clock.retries, 1);
-    /* Last raw panel event, to check control IDs on the device. */
-    p = sq_put(text[11], "LAST "); p = sq_put(p, sq.events ? kinds[sq.kind & 7U] : "---");
-    *p++ = ' '; p = sq_number(p, sq.id, 1); *p++ = ' '; sq_number(p, sq.value, 1);
-}
-/* DIAG, LED view (K1 right): pad LED frames, app/board/panel.c. Values to
- * expect: docs/seqadv/M2-design.md, section 15. */
-static void sq_text_led_diag(char text[12][48])
-{
-    static const char *const modes[SMK37_RGB_MODES] = {"FIX", "OLD", "HIGH", "GAP"};
-    struct smk37_rgb_stats r;
-#ifdef FM1_OPEN_WEB
-    memset(&r, 0, sizeof r);                /* no LED chain in the simulator */
-    r.mode = sq_led_mode_now;
-#else
-    smk37_rgb_stats_read(&r);
-#endif
-    char *p;
-    p = sq_put(text[0], "LED DIAG MODE "); sq_put(p, modes[r.mode % SMK37_RGB_MODES]);
-    sq_put(text[1], "K1 PAGE  K2 MODE");
-    p = sq_put(text[2], "SENT "); sq_number(p, (long)r.sent, 1);
-    p = sq_put(text[3], "WAIT LCD "); sq_number(p, (long)r.wait_lcd, 1);
-    p = sq_put(text[4], "WAIT GAP "); sq_number(p, (long)r.wait_gap, 1);
-    p = sq_put(text[5], "LCD BIT1 "); sq_number(p, (long)r.high, 1);
-    p = sq_put(text[6], "US "); p = sq_number(p, (long)r.us, 1); *p++ = ' ';
-    p = sq_number(p, r.sent ? (long)r.us_min : 0L, 1); *p++ = '-'; sq_number(p, (long)r.us_max, 1);
-    p = sq_put(text[7], "TIMEOUT "); p = sq_number(p, (long)r.timeouts, 1);
-    p = sq_put(p, " BUSY "); sq_number(p, (long)r.busy, 1);
-    p = sq_put(text[8], "REG CHG "); p = sq_number(p, (long)r.regs, 1);
-    p = sq_put(p, " WHAT "); sq_number(p, (long)r.regs_which, 1);
-    p = sq_put(text[9], "CON "); p = sq_hex(p, r.con); p = sq_put(p, " BD "); sq_number(p, (long)r.baud, 1);
-    p = sq_put(text[10], "IOMAP "); sq_hex(p, r.iomap);
-    p = sq_put(text[11], "LCD RECOVER "); sq_number(p, (long)r.lcd_recover, 1);
-}
-static void sq_draw_diag_screen(void)
-{
-    char lines[12][48];
-    if (sq.diag_page) sq_text_led_diag(lines); else sq_text_diag(lines);
-    for (unsigned line = 0; line < 12; ++line) {
-        lines[line][20] = 0;                /* 20 columns at scale 2 */
-        if (!sq_changed(W_DIAG + line, sq_sig_text(lines[line]))) continue;
-        unsigned y = 4 + line * 20U;
-        uint16_t c = line == 0 ? SQ_CYAN : line == (sq.diag_page ? 1U : 10U) ? SQ_FAINT : SQ_LIGHT;
-        paint_fill(0, y, 240, 14, BACK);
-        sq_text(0, y, lines[line], 2, c, BACK);
-    }
-}
-/* The whole frame, in both passes of the band renderer (screen.c). */
-static void sq_draw(void)
-{
-    /* A screen change marks every band; pass 2 then redraws them all. */
-    if (sq_changed(W_BACK, sq.screen + 1U)) paint_fill(0, 0, FM1_SCREEN_WIDTH, FM1_SCREEN_HEIGHT, BACK);
-    if (sq.screen == SQ_SCREEN_DIAG) { sq_draw_diag_screen(); return; }
-    sq_draw_header();
-    sq_draw_track_line();
-    if (sq.screen == SQ_SCREEN_STEPS) sq_draw_steps_screen();
-    else if (sq.screen == SQ_SCREEN_MENU) sq_draw_menu_screen();
-    else sq_draw_track_screen();
-    sq_draw_footer();
+#undef STEP
 }
 
-/* Called from groove_screen_control after the panel has been read. */
-static void sq_frame(void)
+/* ---- Notes ---- */
+static unsigned sq_key_track(void) { return pr.key_lock ? pr.key_lock - 1U : sq.track; }
+static unsigned sq_lane_note(unsigned lane) { unsigned n = seq_track(sq.track)->pad_base + lane; return n > 127U ? 127U : n; }
+/* Pad -> sound 0..15: the bottom row is 1-8, as on drum machines. */
+static unsigned sq_pad_sound(unsigned pad) { return pad >= 8 ? pad - 8 : pad + 8; }
+static unsigned sq_pad_note(unsigned pad)
 {
+    if (sq_is_drum()) return sq_lane_note(sq_pad_sound(pad));
+    int note = SQ_KEY_BASE + 12 * sq.octave + (int)sq_pad_sound(pad);
+    return (unsigned)sq_clamp(note, 0, 127);
+}
+static void sq_erase_note(int note)
+{
+    sq.hold_used = 1;
+    if (seq_running()) { seq_erase(sq.track, note, 1); return; }
+    sq_undo_mark(sq.track);
+    if (note < 0) seq_pattern_clear(sq.track, sq_seq()); else seq_lane_clear(sq.track, sq_seq(), (unsigned)note);
+}
+/* Steps being edited: the held pads, else the one touched last. */
+static unsigned sq_edit_first(void)
+{ for (unsigned i = 0; i < 16; ++i) if (sq.pads_down & (1U << i)) return sq.page * 16U + i; return sq.step; }
+static void sq_edit_begin(void)
+{ if (!sq.pads_edited) { sq_undo_mark(sq.track); sq.pads_edited = 1; } }
+/* A note goes into the step(s) being edited. */
+static void sq_step_note_in(unsigned note, unsigned velocity)
+{
+    sq_edit_begin();
+    unsigned t = sq.track, s = sq_seq();
+    for (unsigned i = 0; i < 16; ++i) {
+        unsigned step = sq.page * 16U + i;
+        if (!(sq.pads_down & (1U << i)) && (sq.pads_down || step != sq.step)) continue;
+        if (!sq.step_keyed && !sq_is_drum())            /* the first key replaces, the others add */
+            for (unsigned id = seq_step_first(t, s, step), next; id != SEQ_NIL; id = next) {
+                next = seq_step_next(id);
+                if (seq_event(id)->note < 128) seq_remove(t, s, id);
+            }
+        if (seq_note_add(t, s, step, note, velocity, pr.gate) == SEQ_NIL) sq_toast("STEP", "FULL", -1);
+    }
+    sq.step_keyed = 1;
+}
+static int sq_step_recording(void) { return sq.pads == PADS_STEP && sq.rec && !sq_playing(); }
+static void sq_key(unsigned id, unsigned velocity)
+{
+    const unsigned modes = PLAY_ARP_MODES;
+    unsigned layer = sq.hold == B_REPEAT ? SQ_NONE : sq.hold;
+    if (!velocity) {
+        if (sq.repeat_key == id) sq.repeat_key = SQ_NONE;
+        if (sq.keys_down) --sq.keys_down;
+        if (seq_running()) seq_erase(sq.track, -1, 0);
+        play_event(PLAY_KEYS, id, sq_key_track(), 0, 0);
+        if (!sq.keys_down && sq.step_keyed && !sq.pads_down && sq_step_recording()) {
+            /* Step recording: the chord is in, go to the next step. */
+            sq.step = (uint8_t)((sq.step + 1U) % seq_pattern(sq.track, sq_seq())->length);
+            sq.page = (uint8_t)(sq.step / 16U);
+        }
+        if (!sq.keys_down && !sq.pads_down) sq.step_keyed = 0;     /* a held step keeps collecting */
+        return;
+    }
+    ++sq.keys_down;
+    int note = SQ_KEY_BASE + 12 * sq.octave + (int)id;
+    if (note < 0 || note > 127) return;
+    if (sq.shift || layer == B_ARP || (sq.hold == B_REPEAT && id >= KEY_RATE && id < KEY_RATE + 8U)) {
+        uint32_t now = fm1_millis();
+        unsigned arp = layer == B_ARP;
+        if (id < modes) { pr.arp_mode = (uint8_t)id; sq_toast("ARP", play_arp_name(id), -1); }
+        else if (id == KEY_ARP_OCT) { pr.arp_octaves = (uint8_t)(pr.arp_octaves % 4U + 1U); sq_toast_number("ARP OCTAVES", pr.arp_octaves, -1); }
+        else if (id == KEY_ARP_LATCH) { pr.arp_latch ^= 1U; sq_toast("ARP LATCH", pr.arp_latch ? "ON" : "OFF", -1); }
+        else if (id == KEY_GATE_UP || id == KEY_GATE_DOWN) {
+            int d = id == KEY_GATE_UP ? 1 : -1;
+            if (arp) { pr.arp_gate = (uint8_t)sq_clamp(pr.arp_gate + 5 * d, 5, 100); sq_toast_number("ARP GATE %", pr.arp_gate, pr.arp_gate); }
+            else { pr.gate = (uint8_t)sq_clamp(pr.gate + 3 * d, 3, 255); sq_toast_number("NOTE LENGTH", (int)seq_gate_ticks(pr.gate), -1); }
+        } else if (id == KEY_TAP) { sq_tap(now); sq_toast_number("TEMPO", (int)seqadv_clock.bpm, -1); }
+        else if (id == KEY_TEMPO_UP || id == KEY_TEMPO_DOWN) {
+            sq_tempo((int)seqadv_clock.bpm + (id == KEY_TEMPO_UP ? 1 : -1));
+            sq_toast_number("TEMPO", (int)seqadv_clock.bpm, -1);
+            sq.repeat_key = (uint8_t)id; sq.repeat_at = now + 400U;
+        } else if (id == KEY_SWING_UP || id == KEY_SWING_DOWN) {
+            seq_set_swing((unsigned)sq_clamp((int)seq_swing() + (id == KEY_SWING_UP ? 1 : -1), 0, SEQ_SWINGS - 1));
+            sq_toast_number("SWING %", (int)seq_swing_percent(seq_swing()), -1);
+        } else if (id >= KEY_RATE && id < KEY_RATE + 8U) {
+            unsigned rate = sq_rates[id - KEY_RATE]; char s[8]; sq_rate_name(s, rate);
+            if (arp) pr.arp_rate = (uint8_t)rate; else if (sq.hold == B_REPEAT) pr.repeat_rate = (uint8_t)rate;
+            else (void)seq_set_rate(sq.track, sq_seq(), rate);
+            sq_toast(arp ? "ARP RATE" : sq.hold == B_REPEAT ? "REPEAT RATE" : "STEP RATE", s, -1);
+        } else if (id == KEY_RESET) sq_panic_all();
+        sq_apply();
+        return;
+    }
+    if (layer == B_SCALE) {                 /* transpose: C4 (key 13) = 0 */
+        int semitones = (int)id - 12; char s[8], *p = s;
+        if (semitones > 0) *p++ = '+';
+        sq_number(p, semitones, 1);
+        seq_transpose(semitones); sq_toast("TRANSPOSE", s, -1);
+        return;
+    }
+    if (layer == B_PARA) {
+        if (id < 16) { play_release_all(); seq_set_channel(sq.track, id); sq_toast_number("CHANNEL", (int)id + 1, -1); }
+        return;
+    }
+    if (layer == B_FX) { sq_erase_note(note); return; }
+    velocity = sq_curve(velocity, pr.key_curve, pr.key_fixed);
+    if (sq.keys_down == 1) sq.last_count = 0;
+    uint8_t chord[PLAY_CHORD];
+    unsigned n = play_chord_notes(play_snap((unsigned)note), chord);
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned known = 0;
+        for (unsigned k = 0; k < sq.last_count; ++k) known |= sq.last[k] == chord[i];
+        if (!known && sq.last_count < 4) sq.last[sq.last_count++] = chord[i];
+        if (sq.pads == PADS_STEP && (sq.pads_down || sq_step_recording()))
+            sq_step_note_in(chord[i], velocity);
+    }
+    sq.last_velocity = (uint8_t)velocity;
+    unsigned track = sq_key_track();
+    if (track == sq.track && sq_is_drum()) {
+        int lane = note - seq_track(track)->pad_base;
+        if (lane >= 0 && lane < 16) sq.lane = (uint8_t)lane;
+    }
+    play_event(PLAY_KEYS, id, track, (unsigned)note, velocity);
+}
+
+/* ---- Pads ---- */
+static void sq_step_toggle(unsigned step)
+{
+    unsigned t = sq.track, s = sq_seq();
+    sq_undo_mark(t);
+    if (sq_is_drum()) {
+        unsigned note = sq_lane_note(sq.lane), id = seq_find(t, s, step, note);
+        if (id != SEQ_NIL) seq_remove(t, s, id);
+        else (void)seq_note_add(t, s, step, note, sq.last_velocity, pr.gate);
+    } else if (seq_step_notes(t, s, step)) seq_step_clear(t, s, step);
+    else for (unsigned i = 0; i < sq.last_count; ++i) (void)seq_note_add(t, s, step, sq.last[i], sq.last_velocity, pr.gate);
+    sq.step = (uint8_t)step;
+}
+/* 16 levels: the pads are velocities 8, 16 .. 127 of one sound. */
+static unsigned sq_level_velocity(unsigned pad) { unsigned v = (sq_pad_sound(pad) + 1U) * 8U; return v > 127U ? 127U : v; }
+static void sq_pad(unsigned id, unsigned velocity)
+{
+    unsigned bit = 1U << id;
+    if (!velocity) {
+        play_event(PLAY_PADS, id, sq.track, 0, 0);
+        if (seq_running()) seq_erase(sq.track, -1, 0);
+        if (sq.pads_down & bit) {
+            if (!sq.pads_edited && fm1_millis() - sq.pad_since < 350U) sq_step_toggle(sq.page * 16U + id);
+            sq.pads_down &= (uint16_t)~bit;
+            if (!sq.pads_down) sq.pads_edited = 0;
+            sq.step_keyed = 0;
+        }
+        if (sq.hold == B_SEQ && sq.seq_first == id) sq.seq_first = SQ_NONE;
+        return;
+    }
+    if (sq.view == VIEW_SONG && sq.hold == SQ_NONE) {   /* write the song: each tap adds a sequence after the cursor */
+        unsigned at = seq_song_length() ? sq.song + 1U : 0;
+        if (seq_song_insert(at, id, 1)) sq_toast("SONG", "FULL", -1); else sq.song = (uint8_t)at;
+        return;
+    }
+    switch (sq.hold) {
+    case B_PARA: sq_select(id); return;
+    case B_SEQ:
+        if (sq.shift) {
+            unsigned from = sq_seq();
+            if (id == from) return;
+            int r = seq_free() ? seq_pattern_copy(sq.track, from, sq.track, id) : seq_sequence_copy(from, id);
+            sq_toast(r ? "MEMORY" : "COPIED TO", "", -1);
+            sq_toast_number(r ? "NO ROOM" : "COPIED TO", (int)id + 1, -1);
+        } else if (sq.seq_first != SQ_NONE && sq.seq_first != id) { seq_chain(sq.track, sq.seq_first, id); sq_toast("CHAIN", "ON", -1); }
+        else { sq.seq_first = (uint8_t)id; seq_select(sq.track, id); }
+        return;
+    case B_PATCH:
+        if (sq_is_drum()) { unsigned lane = sq_pad_sound(id); seq_lane_mute(sq.track, lane, !seq_lane_muted(sq.track, lane)); }
+        return;
+    case B_ARP: if (id < PLAY_ARP_MODES) { pr.arp_mode = (uint8_t)id; sq_apply(); } return;
+    case B_SCALE: if (id && id < PLAY_SCALES) { pr.scale = (uint8_t)id; sq.scale_on = 1; } else if (!id) sq.scale_on = 0; sq_apply(); return;
+    case B_CHORD:
+        if (id == PLAY_CHORD_MEMORY) play_chord_memory(sq.last, sq.last_count);
+        if (id && id < PLAY_CHORDS) { pr.chord = (uint8_t)id; sq.chord_on = 1; } else if (!id) sq.chord_on = 0;
+        sq_apply(); return;
+    case B_GLOBE:
+        if (id >= SQ_PROJECTS) return;
+        if (sq.shift || !store_used(id)) { pr.slot = (uint8_t)id; sq_save(id); }
+        else { int r = sq_load(id); pr.slot = (uint8_t)id; sq_toast(r ? "DAMAGED" : "OPENED", store_name(id), -1); }
+        return;
+    case B_FX:
+        if (sq.pads == PADS_STEP) {
+            unsigned step = sq.page * 16U + id;
+            if (step < seq_pattern(sq.track, sq_seq())->length) { sq_undo_mark(sq.track); seq_step_clear(sq.track, sq_seq(), step); }
+        } else if (sq.pads == PADS_PLAY) sq_erase_note((int)sq_pad_note(id));
+        else if (id < 8) { sq_select(sq.bank * 8U + id); sq_erase_note(-1); }
+        return;
+    default: break;
+    }
+    if (sq.pads == PADS_STEP) {
+        unsigned step = sq.page * 16U + id;
+        if (step >= seq_pattern(sq.track, sq_seq())->length) return;
+        if (!sq.pads_down) { sq.pads_edited = 0; sq.pad_since = fm1_millis(); }
+        sq.pads_down |= (uint16_t)bit; sq.step = (uint8_t)step; sq.step_keyed = 0;
+    } else if (sq.pads == PADS_PLAY) {
+        if (sq.second) { play_event(PLAY_PADS, id, sq.track, sq_is_drum() ? sq_lane_note(sq.lane) : sq.last[0], sq_level_velocity(id)); return; }
+        if (sq_is_drum()) sq.lane = (uint8_t)sq_pad_sound(id);
+        velocity = sq_curve(velocity, pr.pad_curve, pr.pad_fixed);
+        sq.last_velocity = (uint8_t)velocity;
+        if (!sq_is_drum()) { sq.last[0] = (uint8_t)sq_pad_note(id); sq.last_count = 1; }
+        play_event(PLAY_PADS, id, sq.track, sq_pad_note(id), velocity);
+    } else if (pr.pad_layout) { if (sq.shift) sq_mute_toggle(id); else sq_select(id); }
+    else if (id < 8) sq_select(sq.bank * 8U + id);
+    else sq_mute_toggle(sq.bank * 8U + id - 8U);
+}
+
+/* ---- Buttons ---- */
+static void sq_mode(unsigned pads)
+{
+    if (sq.view == VIEW_MAIN && sq.pads == pads) sq.second ^= 1U;     /* again: the second view */
+    else { sq.pads = (uint8_t)pads; sq.second = 0; }
+    sq.view = VIEW_MAIN; sq.pads_down = 0; sq.step_page = 0;
+}
+static void sq_button_tap(unsigned id)
+{
+    switch (id) {
+    case B_PARA: sq_mode(PADS_TRACK); return;
+    case B_SEQ: sq_mode(PADS_STEP); return;
+    case B_PATCH: sq_mode(PADS_PLAY); return;
+    case B_ARP: sq.arp_on ^= 1U; sq_toast("ARP", sq.arp_on ? "ON" : "OFF", -1); break;
+    case B_SCALE: sq.scale_on ^= 1U; sq_toast("SCALE", sq.scale_on ? play_scale_name(pr.scale) : "OFF", -1); break;
+    case B_CHORD: sq.chord_on ^= 1U; sq_toast("CHORD", sq.chord_on ? play_chord_name(pr.chord) : "OFF", -1); break;
+    case B_REPEAT: sq.repeat_on = !sq.repeat_was; sq_toast("NOTE REPEAT", sq.repeat_on ? "ON" : "OFF", -1); break;
+    case B_FX: sq_undo(); return;
+    case B_GLOBE: sq.view = sq.view == VIEW_MAIN ? VIEW_MENU : VIEW_MAIN; return;
+    default: return;
+    }
+    sq_apply();
+}
+static void sq_button(unsigned id, int down)
+{
+    switch (id) {
+    case B_PARA: case B_SEQ: case B_PATCH: case B_ARP: case B_REPEAT: case B_SCALE: case B_CHORD: case B_FX: case B_GLOBE:
+        if (down) {
+            if (id == B_GLOBE && sq.shift) { sq.view = sq.view == VIEW_DIAG ? VIEW_MAIN : VIEW_DIAG; return; }
+            if (sq.hold != SQ_NONE) return;
+            sq.hold = (uint8_t)id; sq.hold_used = 0; sq.hold_since = fm1_millis(); sq.seq_first = SQ_NONE;
+            if (id == B_REPEAT) { sq.repeat_was = sq.repeat_on; sq.repeat_on = 1; sq_apply(); }
+        } else if (sq.hold == id) {
+            unsigned tapped = !sq.hold_used && fm1_millis() - sq.hold_since < SQ_TAP_MS;
+            sq.hold = SQ_NONE;
+            if (id == B_FX) seq_erase(sq.track, -1, 0);
+            if (id == B_SCALE && !tapped && !pr.transpose_latch) seq_transpose(0);
+            if (id == B_REPEAT && !tapped) { sq.repeat_on = sq.repeat_was; sq_apply(); }
+            if (tapped) sq_button_tap(id);
+        }
+        return;
+    default: break;
+    }
+    if (!down) return;
+    int delta = id == B_RIGHT || id == B_OCT_UP ? 1 : -1;
+    switch (id) {
+    case B_PLAY: if (sq.shift) sq_panic_all(); else if (sq_playing() || sq.follow) sq_stop(); else sq_play(); break;
+    case B_REC: if (sq.shift) sq_save(pr.slot); else sq_record(); break;
+    case B_FADER_BANK: sq_select((sq.bank ^ 1U) * 8U + sq.track % 8U); break;
+    case B_LEFT: case B_RIGHT:
+        if (sq.view == VIEW_MENU) sq.menu = (uint8_t)sq_clamp(sq.menu + delta, 0, M_COUNT);
+        else if (sq.view == VIEW_SONG) sq.song = (uint8_t)sq_clamp(sq.song + delta, 0, sq_clamp((int)seq_song_length() - 1, 0, SEQ_SONG - 1));
+        else if (sq.pads == PADS_STEP) sq_page(sq.page + delta);
+        else sq_select((sq.track + SEQ_TRACKS + (unsigned)delta) % SEQ_TRACKS);
+        break;
+    case B_OCT_DOWN: case B_OCT_UP:
+        sq.octave = (int8_t)sq_clamp(sq.octave + delta, -3, 3); sq_toast_number("OCTAVE", sq.octave, -1);
+        break;
+    default: break;                         /* BT: M-VAVE's library */
+    }
+}
+
+static const char *const sq_global_names[8];
+static void sq_global_text(unsigned id, char *s);
+/* Pad LED frame mode (app/board/panel.c, DIAG LED view). */
+static unsigned sq_led_mode_now;
+static void sq_led_mode(int delta)
+{
+    sq_led_mode_now = (sq_led_mode_now + SMK37_RGB_MODES + (delta > 0 ? 1U : SMK37_RGB_MODES - 1U)) % SMK37_RGB_MODES;
+#ifndef FM1_OPEN_WEB
+    smk37_rgb_mode(sq_led_mode_now);
+#endif
+}
+
+/* ---- Knobs, faders, wheels ---- */
+/* The eight SHIFT knobs, on every screen. */
+static void sq_global_knob(unsigned id, int delta)
+{
+    unsigned t = sq.track, s = sq_seq();
+    char v[14];
+    switch (id) {
+    case 0: sq_tempo((int)seqadv_clock.bpm + delta); break;
+    case 1: seq_set_swing((unsigned)sq_clamp((int)seq_swing() + delta, 0, SEQ_SWINGS - 1)); break;
+    case 2: seq_set_length(t, s, (unsigned)sq_clamp(seq_pattern(t, s)->length + delta, 1, SEQ_STEPS));
+            if (sq.page * 16U >= seq_pattern(t, s)->length) sq.page = (uint8_t)((seq_pattern(t, s)->length - 1U) / 16U);
+            if (sq.step >= seq_pattern(t, s)->length) sq.step = (uint8_t)(seq_pattern(t, s)->length - 1U);
+            break;
+    case 3: (void)seq_set_rate(t, s, sq_next(sq_rates, 8, seq_pattern(t, s)->rate, delta)); break;
+    case 4: pr.gate = (uint8_t)seq_gate_code((unsigned)sq_clamp((int)seq_gate_ticks(pr.gate) + 3 * delta, 3, 384)); break;
+    case 5: seq_set_record_grid(sq_next(sq_grids, 6, seq_record_grid(), delta), seq_record_strength()); break;
+    case 6: seq_set_record_grid(seq_record_grid(), (unsigned)sq_clamp((int)seq_record_strength() + 5 * delta, 0, 100)); break;
+    default: seq_transpose(sq_clamp(seq_transposition() + delta, -36, 36)); break;
+    }
+    sq_global_text(id, v); sq_toast(sq_global_names[id], v, -1);
+}
+/* STEP page: properties of the notes in the edited step(s). */
+static void sq_step_knob(unsigned id, int delta)
+{
+    unsigned t = sq.track, s = sq_seq();
+    if (id == 0 && sq_is_drum()) { sq.lane = (uint8_t)sq_clamp(sq.lane + delta, 0, 15); return; }
+    sq_edit_begin();
+    for (unsigned i = 0; i < 16; ++i) {
+        unsigned step = sq.page * 16U + i;
+        if (!(sq.pads_down & (1U << i)) && (sq.pads_down || step != sq.step)) continue;
+        if (id == 7) {                      /* K8 left: remove the step's control locks */
+            for (unsigned e = seq_step_first(t, s, step), next; delta < 0 && e != SEQ_NIL; e = next) {
+                next = seq_step_next(e);
+                if (seq_event(e)->note >= 128) seq_remove(t, s, e);
+            }
+            continue;
+        }
+        if (id == 0) {                      /* K1: move the chord */
+            uint8_t note[16], velocity[16], gate[16], timing[16], cond[16]; unsigned n = 0;
+            for (unsigned e = seq_step_first(t, s, step), next; e != SEQ_NIL && n < 16; e = next) {
+                const struct seq_event *ev = seq_event(e);
+                next = seq_step_next(e);
+                if (ev->note >= 128) continue;
+                note[n] = ev->note; velocity[n] = ev->velocity; gate[n] = ev->gate; timing[n] = ev->timing; cond[n++] = ev->cond;
+            }
+            int fits = 1;
+            for (unsigned k = 0; k < n; ++k) fits &= note[k] + delta >= 0 && note[k] + delta <= 127;
+            if (!fits) continue;
+            for (unsigned k = 0; k < n; ++k) seq_remove(t, s, seq_find(t, s, step, note[k]));
+            for (unsigned k = 0; k < n; ++k) {
+                unsigned e = seq_note_add(t, s, step, (unsigned)(note[k] + delta), velocity[k], seq_gate_ticks(gate[k]));
+                if (e != SEQ_NIL) seq_note_change(t, s, e, -1000, -1000, (int)(timing[k] & 63U) - 32, (int)(timing[k] >> 6) + 1, cond[k]);
+            }
+            continue;
+        }
+        for (unsigned e = seq_step_first(t, s, step), next; e != SEQ_NIL; e = next) {
+            const struct seq_event *ev = seq_event(e);
+            next = seq_step_next(e);
+            if (ev->note >= 128 || (sq_is_drum() && ev->note != sq_lane_note(sq.lane))) continue;
+            int velocity = -1000, gate = -1000, nudge = -1000, ratchet = -1000, cond = -1000;
+            if (id == 1) velocity = ev->velocity + delta;
+            else if (id == 2) gate = sq_clamp((int)seq_gate_ticks(ev->gate) + 3 * delta, 1, 2004);
+            else if (id == 3) nudge = sq_clamp(seq_event_nudge(e) + delta, -24, 23);
+            else if (id == 4) cond = sq_clamp((ev->cond > 100 ? 100 : ev->cond) + 5 * delta, 5, 100);
+            else if (id == 5) { cond = ev->cond < 100 ? 100 : ev->cond; cond = sq_clamp(cond + delta, SEQ_COND_ALWAYS, SEQ_COND_LAST); }
+            else ratchet = sq_clamp((int)seq_event_ratchet(e) + delta, 1, 4);
+            seq_note_change(t, s, e, velocity, gate, nudge, ratchet, cond);
+        }
+    }
+}
+/* A knob or fader of the track moved to a new value. */
+static void sq_control(unsigned slot, int value)
+{
+    struct sq_control *m = &pr.map[sq.track][slot];
+    char label[SQ_LABEL + 1];
+    memcpy(label, m->label, SQ_LABEL); label[SQ_LABEL] = 0;
+    value = sq_clamp(value, 0, 127);
+    if (sq.hold == B_FX) { sq.hold_used = 1; sq_undo_mark(sq.track); seq_lock_clear(sq.track, sq_seq(), slot); sq_toast(label, "ERASED", -1); return; }
+    if (m->cc == SQ_CC_NONE) { sq_toast("NOT MAPPED", "", -1); return; }
+    if (sq.pads == PADS_STEP && sq.pads_down) {     /* hold step + control: lock */
+        sq_edit_begin();
+        for (unsigned i = 0; i < 16; ++i)
+            if ((sq.pads_down & (1U << i)) && seq_lock_set(sq.track, sq_seq(), sq.page * 16U + i, slot, (unsigned)value, 0, 1) == SEQ_NIL) sq_toast("STEP", "FULL", -1);
+        if (!seq_running()) sq_slot_send(sq.track, slot, (unsigned)value);      /* hear it */
+        sq_toast_number(label, value, value);
+        return;
+    }
+    if (value != m->value) {
+        m->value = (uint8_t)value;
+        sq_slot_send(sq.track, slot, (unsigned)value);
+        if (sq.rec && seq_running()) seq_record_control(sq.track, slot, (unsigned)value);
+    }
+    sq_toast_number(label, value, value);
+}
+static void sq_encoder(unsigned id, int delta)
+{
+    if (id >= SQ_KNOBS) return;
+    if (sq.shift) { sq_global_knob(id, delta); return; }
+    if (sq.hold == B_ARP || (sq.hold == B_REPEAT && !id)) {
+        if (sq.hold == B_REPEAT) pr.repeat_rate = (uint8_t)sq_next(sq_rates, 8, pr.repeat_rate, delta);
+        else if (id == 0) pr.arp_mode = (uint8_t)sq_clamp(pr.arp_mode + delta, 0, PLAY_ARP_MODES - 1);
+        else if (id == 1) pr.arp_rate = (uint8_t)sq_next(sq_rates, 8, pr.arp_rate, delta);
+        else if (id == 2) pr.arp_octaves = (uint8_t)sq_clamp(pr.arp_octaves + delta, 1, 4);
+        else if (id == 3) pr.arp_gate = (uint8_t)sq_clamp(pr.arp_gate + 5 * delta, 5, 100);
+        else if (id == 4) pr.arp_latch = delta > 0;
+        sq.hold_used = 1; sq_apply();
+        return;
+    }
+    if (sq.hold == B_SCALE) { if (!id) pr.root = (uint8_t)sq_clamp(pr.root + delta, 0, 11); sq.hold_used = 1; sq_apply(); return; }
+    if (sq.hold == B_SEQ) {
+        sq.hold_used = 1;
+        if (id == 0) seq_set_free(delta > 0);
+        else if (id == 1) seq_set_change((unsigned)sq_clamp((int)seq_change() + delta, 0, SEQ_CHANGE_MODES - 1));
+        else if (id == 2) { seq_song_mode(delta > 0); }
+        return;
+    }
+    if (sq.view == VIEW_DIAG) { if (!id) sq.diag_page = (uint8_t)(delta > 0); else if (id == 1 && sq.diag_page) sq_led_mode(delta); return; }
+    if (sq.view == VIEW_MENU) {
+        if (id == 0) sq.menu = (uint8_t)sq_clamp(sq.menu + delta, 0, M_COUNT);
+        else if (id == 1) { if (sq.menu == M_COUNT) sq.view = VIEW_SONG; else sq_menu_change(delta); }
+        return;
+    }
+    if (sq.view == VIEW_SONG) {
+        unsigned n = seq_song_length();
+        const struct seq_song_entry *e = seq_song_entry(sq.song);
+        if (id == 0) { sq.song = (uint8_t)sq_clamp(sq.song + delta, 0, n ? (int)n - 1 : 0); if (!seq_running()) seq_song_seek(sq.song); }
+        else if (id == 1 && e) seq_song_change(sq.song, (unsigned)sq_clamp(e->scene + delta, 0, SEQ_SEQUENCES - 1), e->repeats);
+        else if (id == 2 && e) seq_song_change(sq.song, e->scene, (unsigned)sq_clamp(e->repeats + delta, 1, 99));
+        else if (id == 3 && e && delta < 0) { seq_song_remove(sq.song); if (sq.song && sq.song >= n - 1U) --sq.song; }
+        else if (id == 4) seq_song_loop(delta > 0);
+        else if (id == 5) seq_song_mode(delta > 0);
+        return;
+    }
+    if (sq.pads == PADS_STEP && !sq.step_page) { sq_step_knob(id, delta); return; }
+    unsigned slot = (sq.pads == PADS_STEP ? sq.step_page - 1U : sq.knob_bank) * SQ_KNOBS + id;
+    int now = -1;
+    if (sq.pads == PADS_STEP && sq.pads_down) now = seq_lock_get(sq.track, sq_seq(), sq_edit_first(), slot);
+    if (now < 0) now = pr.map[sq.track][slot].value;
+    sq_control(slot, now + delta);
+}
+/* Faders share an analog switch with the pads, so a hard pad hit can move
+ * their reading a little: a resting fader needs a change of 3 to wake up,
+ * and stays awake while it moves. Then PICKUP: nothing is sent until the
+ * fader reaches the control's value, unless FADERS is set to JUMP. */
+static void sq_fader(unsigned id, int value)
+{
+    static uint32_t moved[SQ_FADERS];
+    unsigned bit = 1U << id, slot = SQ_SLOT_FADER + id;
     uint32_t now = fm1_millis();
-    if (now - sq.window_start >= 1000U) {
-        sq.window_start = now;
-        if (sq.late_count) {
-            sq.shown_late_min = sq.late_min / 24U; sq.shown_late_max = sq.late_max / 24U;
-            sq.shown_late_avg = sq.late_sum / sq.late_count / 24U;
-            sq.late_min = ~0U; sq.late_max = sq.late_sum = sq.late_count = 0;
+    if (!(sq.fader_seen & bit)) {           /* start-up report: that is where it stands */
+        sq.fader_seen |= (uint8_t)bit; sq.fader_at[id] = (uint8_t)value; moved[id] = now - 1000U;
+        return;
+    }
+    int from = sq.fader_at[id], change = value - from;
+    if (now - moved[id] > 300U && change < 3 && change > -3) return;
+    moved[id] = now; sq.fader_at[id] = (uint8_t)value;
+    if (sq.pads == PADS_STEP && sq.pads_down) { sq_control(slot, value); return; }
+    int target = pr.map[sq.track][slot].value;
+    if (!pr.fader_jump && !(sq.fader_live & bit) && sq.hold != B_FX) {
+        if ((from < target && value < target) || (from > target && value > target)) {
+            char s[14], *p = sq_number(s, value, 1); p = sq_put(p, ">"); sq_number(p, target, 1);
+            sq_toast("PICK UP", s, value);
+            return;
         }
     }
-    /* TEMPO+/- held with SHIFT: repeat. */
-    if (sq.repeat_key != SQ_NONE) {
-        if (!sq.shift) sq.repeat_key = SQ_NONE;
-        else if ((int32_t)(now - sq.repeat_at) >= 0) {
-            sq_tempo(seqadv_clock.bpm + (sq.repeat_key == SQ_KEY_TEMPO_UP ? 1U : -1U));
-            sq.repeat_at = now + 60U;
+    sq.fader_live |= (uint8_t)bit;
+    sq_control(slot, value);
+}
+/* Wheels go to the track they were moved on until they are back at rest. */
+static void sq_wheel(unsigned id, int value)
+{
+    static uint8_t seen, last[2] = {64, 0};
+    unsigned i = id - SQ_FADER_PITCH;
+    if (!(seen & (1U << i))) { seen |= (uint8_t)(1U << i); last[i] = (uint8_t)value; if (value == (i ? 0 : 64)) return; }
+    int change = value - last[i], rest = i ? 0 : 64;
+    if (!change || (value != rest && change == 1 && i && last[i]) || (value != rest && change == -1 && i)) return;   /* mod wheel noise */
+    last[i] = (uint8_t)value;
+    unsigned slot = i ? SQ_SLOT_MOD : SQ_SLOT_PITCH;
+    if (sq.hold == B_FX) { sq.hold_used = 1; sq_undo_mark(sq.track); seq_lock_clear(sq.track, sq_seq(), slot); sq_toast(i ? "MOD WHEEL" : "PITCH", "ERASED", -1); return; }
+    unsigned track = sq.track;
+    if (i) { if (value == rest || sq.mod_active) track = sq.mod_track; else { sq.mod_track = sq.track; } sq.mod_active = value != rest; }
+    else { if (value == rest || sq.bend_active) track = sq.bend_track; else { sq.bend_track = sq.track; } sq.bend_active = value != rest; }
+    sq_slot_send(track, slot, (unsigned)value);
+    if (sq.rec && seq_running()) { seq_record_control(track, slot, (unsigned)value); if (value == rest) seq_record_control_end(track, slot); }
+    if (i) sq_toast_number("MOD WHEEL", value, value); else sq_toast_number("PITCH", value - 64, value);
+}
+static void sq_pressure(unsigned pad, unsigned value)
+{
+    static uint8_t sent;
+    if (value > 127U) value = 127;
+    play_pressure(PLAY_PADS, pad, value);
+    if (!pr.pressure || sq.pads != PADS_PLAY) return;
+    if (value == sent || (value && (value > sent ? value - sent : sent - value) < 4U)) return;
+    sent = (uint8_t)value; sq_send(sq.track, 0xd0, value, 0);
+}
+
+/* Every panel event, from smk37_control_event (app/smk37_controls.c). */
+void seqadv_event(unsigned kind, unsigned id, int value)
+{
+    if (!sq.active) return;
+    if (kind != SMK37_PRESSURE) { sq.kind = (uint8_t)kind; sq.id = (uint8_t)id; sq.value = (int16_t)value; ++sq.events; }
+    if (kind == SMK37_BUTTON && id == B_KNOB_BANK) {
+        uint32_t now = fm1_millis();
+        if (value) { sq.shift = 1; sq.shift_used = 0; sq.shift_since = now; }
+        else {
+            if (sq.shift && !sq.shift_used && now - sq.shift_since < SQ_TAP_MS) {
+                if (sq.pads == PADS_STEP) sq.step_page = (uint8_t)((sq.step_page + 1U) % (SQ_KNOB_BANKS + 1U));
+                else sq.knob_bank = (uint8_t)((sq.knob_bank + 1U) % SQ_KNOB_BANKS);
+            }
+            sq.shift = 0;
         }
+        return;
     }
-    sq_leds();
-    sq_draw();                              /* pass 1: mark what changed */
-    sq_service();
-    (void)paint_flush(sq_draw, 2);          /* pass 2: one band per free LCD DMA */
+    if (value && kind != SMK37_PRESSURE && kind != SMK37_FADER) {
+        if (sq.shift) sq.shift_used = 1;
+        if (sq.hold != SQ_NONE && !(kind == SMK37_BUTTON && id == sq.hold)) sq.hold_used = 1;
+    }
+    if (kind == SMK37_KEY && id < SQ_KEYS) sq_key(id, value > 0 ? (unsigned)value : 0);
+    else if (kind == SMK37_PAD && id < SQ_PADS) sq_pad(id, value > 0 ? (unsigned)value : 0);
+    else if (kind == SMK37_PRESSURE && id < SQ_PADS) sq_pressure(id, value > 0 ? (unsigned)value : 0);
+    else if (kind == SMK37_BUTTON) sq_button(id, value);
+    else if (kind == SMK37_ENCODER && value) sq_encoder(id, value);
+    else if (kind == SMK37_FADER && id < SQ_FADERS) sq_fader(id, sq_clamp(value, 0, 127));
+    else if (kind == SMK37_FADER && id <= SQ_FADER_MOD) sq_wheel(id, sq_clamp(value, 0, 127));
+    else if (kind == SMK37_PEDAL) {
+        unsigned down = value >= 64, track = sq.sustain ? sq.sustain - 1U : sq_key_track();
+        if (down != (sq.sustain != 0)) { sq_send(track, 0xb0, 64, down ? 127 : 0); sq.sustain = (uint8_t)(down ? track + 1U : 0); }
+    }
+    sq_clock_follow();
 }

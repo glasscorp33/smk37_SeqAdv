@@ -374,6 +374,20 @@ static u32 adc_con = 0;
 
 //--------------------pad--------------------
 s16 padgate[PAD_CNT];
+/* Pad hit thresholds on the 10-bit pad ADC (menu PAD SENSE; levels tried on hardware with KoalaPad).
+ * start: a sample above it starts the rising-edge history (stock 300);
+ * strike: peak a fast rising hit must reach (stock 512, plus the
+ * post-release guard cvel). Level 1 = the stock values. Lower levels let
+ * lighter taps register; too low may double-trigger or catch neighbours. */
+static s16 pad_start=300,pad_strike=512;
+void smk37_pad_sense(unsigned level)
+{
+    static const s16 start[4]={300,240,180,130},strike[4]={512,400,300,220};
+    if(level<1||level>4)level=1;
+    unsigned flags=fm1_device_irq_save();
+    pad_start=start[level-1];pad_strike=strike[level-1];
+    fm1_device_irq_restore(flags);
+}
 typedef struct
 {
   s16 last;
@@ -504,9 +518,9 @@ static FM1_AUDIO_CODE void pad_prc(u8 id,s16 val)
         padgate[id] --;
     else if(padgate[id] < trim_vm_cfg.pad[id][0])
         padgate[id]+=2;
-    /* A cleared history stays zero until the first sample above 300.
-     * Keep the assembly kernel off the idle path; thresholds are unchanged. */
-    i=(val>300 || padkey[id].dat[3])?smk37_pad_history_step(padkey[id].dat,val):0;
+    /* A cleared history stays zero until the first sample above pad_start
+     * (stock 300). Keep the assembly kernel off the idle path. */
+    i=(val>pad_start || padkey[id].dat[3])?smk37_pad_history_step(padkey[id].dat,val):0;
 
     if(padkey[id].sta < PADKEY_DNJET)
     {
@@ -527,7 +541,7 @@ static FM1_AUDIO_CODE void pad_prc(u8 id,s16 val)
             {
                 if(++padkey[id].sta >= PADKEY_DNJET)
                 {
-                    if(padkey[id].last >=  512 +padkey[id].cvel)
+                    if(padkey[id].last >=  pad_strike +padkey[id].cvel)
                         kbd_hw_msg_wr_atom(PADKEY_MSG(id,pad_trim(padkey[id].last,id)));
                     else
                         padkey[id].sta = PADKEY_DNJET;

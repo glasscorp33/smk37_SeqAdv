@@ -118,6 +118,13 @@ jobs:
           cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
             -Iapp tests/seqadv/test_seq.c app/seqadv_seq.c -o test_seq_sanitized
           ./test_seq_sanitized
+          for unit in play store; do
+            cc -std=c11 -O2 -Wall -Wextra -Werror -Iapp tests/seqadv/test_$unit.c app/seqadv_$unit.c -o test_$unit
+            ./test_$unit
+            cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Iapp tests/seqadv/test_$unit.c app/seqadv_$unit.c -o test_${unit}_sanitized
+            ./test_${unit}_sanitized
+          done
 
   simulator:
     name: Browser simulator

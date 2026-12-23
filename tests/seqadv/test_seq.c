@@ -1,276 +1,168 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
-/* Host tests for the SeqAdv sequencer engine (app/seqadv_seq.c): the M1
- * single-track tests (on track 1) and the M2 tests for 16 tracks.
- * Build: cc -std=c11 -Wall -Wextra -Werror -Iapp tests/seqadv/test_seq.c app/seqadv_seq.c */
+/* Host tests for the SeqAdv sequencer engine v2 (app/seqadv_seq.c).
+ * Build: cc -std=c11 -Wall -Wextra -Werror -Iapp tests/seqadv/test_seq.c app/seqadv_seq.c
+ * With -DSEQ_COUNT_OPS the worst-case work per tick is measured and printed. */
 #include "seqadv_seq.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static unsigned failures, checks;
-#define CHECK(cond) do { ++checks; if (!(cond)) { ++failures; \
+#define CHECK(cond) do { ++checks; if (!(cond)) { if (++failures < 40) \
     fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); } } while (0)
 
-/* Every emitted message, stamped with the tick that produced it. */
-struct event { unsigned tick, ports, n; uint8_t b[3]; };
-enum { LOG_MAX = 1 << 20 };
-static struct event *events;
-static unsigned count, now;   /* now: index of the tick being produced */
+/* ---- Receiver: logs every message and checks note pairing ---- */
+struct msg { uint32_t tick; uint8_t ports, n, b[3]; };
+struct ctl { uint32_t tick; uint8_t track, slot; int value; };
+enum { LOG_MAX = 1 << 18 };
+static struct msg *msgs;
+static struct ctl ctls[LOG_MAX];
+static unsigned count, ncontrols;
+static uint32_t now;
+static int in_tick;
+static uint8_t held[3][16][128];
+static unsigned ons, offs, double_on, orphan_off, stray, bad_message;
 
-/* Sounding notes as seen by a receiver, per port, channel and note. */
-static uint8_t held[2][16][128];
-static unsigned ons, offs, double_on, orphan_off, clocks;
-
-static void emit(unsigned ports, const uint8_t *bytes, unsigned n)
+static void midi(unsigned ports, const uint8_t *b, unsigned n)
 {
     if (count < LOG_MAX) {
-        struct event *e = &events[count++];
-        e->tick = now; e->ports = ports; e->n = n; memcpy(e->b, bytes, n);
+        struct msg *m = &msgs[count++];
+        m->tick = now; m->ports = (uint8_t)ports; m->n = (uint8_t)n;
+        memset(m->b, 0, 3); memcpy(m->b, b, n);
     }
-    unsigned status = bytes[0] & 0xf0U, ch = bytes[0] & 15U;
-    if (bytes[0] == 0xf8) ++clocks;
-    for (unsigned p = 0; p < 2; ++p) {
+    if (!ports || ports > 7) ++bad_message;
+    if (n == 1) {
+        if (b[0] != 0xf8 && b[0] != 0xfa && b[0] != 0xfc) ++bad_message;
+        if (b[0] == 0xf8 && (!in_tick || now % 4)) ++stray;
+        return;
+    }
+    unsigned status = b[0] & 0xf0U, ch = b[0] & 15U;
+    if (n != 3 || b[1] > 127 || b[2] > 127 || (status != 0x90 && status != 0x80) || (status == 0x90 && !b[2])) { ++bad_message; return; }
+    if (status == 0x90 && !in_tick) ++stray;            /* note-ons only come from ticks */
+    for (unsigned p = 0; p < 3; ++p) {
         if (!(ports & (1U << p))) continue;
-        if (status == 0x90 && n == 3 && bytes[2]) {
-            if (held[p][ch][bytes[1]]) ++double_on;
-            held[p][ch][bytes[1]] = 1; ++ons;
-        } else if (status == 0x80 || (status == 0x90 && n == 3 && !bytes[2])) {
-            if (!held[p][ch][bytes[1]]) ++orphan_off;
-            held[p][ch][bytes[1]] = 0; ++offs;
-        }
+        if (status == 0x90) { if (held[p][ch][b[1]]) ++double_on; held[p][ch][b[1]] = 1; ++ons; }
+        else { if (!held[p][ch][b[1]]) ++orphan_off; held[p][ch][b[1]] = 0; ++offs; }
     }
 }
+static void control(unsigned track, unsigned slot, int value)
+{
+    CHECK(track < SEQ_TRACKS && slot < SEQ_SLOTS && value >= -1 && value <= 127);
+    if (ncontrols < LOG_MAX) ctls[ncontrols++] = (struct ctl){now, (uint8_t)track, (uint8_t)slot, value};
+}
+static const struct seq_out out = {midi, control};
+
 static unsigned held_total(void)
 {
-    unsigned total = 0;
-    for (unsigned p = 0; p < 2; ++p) for (unsigned c = 0; c < 16; ++c) for (unsigned k = 0; k < 128; ++k) total += held[p][c][k];
-    return total;
+    unsigned n = 0;
+    for (unsigned p = 0; p < 3; ++p) for (unsigned c = 0; c < 16; ++c) for (unsigned k = 0; k < 128; ++k) n += held[p][c][k];
+    return n;
 }
+static void clear_log(void) { count = ncontrols = 0; }
 static void reset(void)
 {
-    count = now = 0; memset(held, 0, sizeof held);
-    ons = offs = double_on = orphan_off = clocks = 0;
-    seq_init();
+    seq_init();                 /* releases what the last test left */
+    clear_log(); now = 0; memset(held, 0, sizeof held);
+    ons = offs = double_on = orphan_off = stray = bad_message = 0;
+    seq_seed(1);
 }
-static void run(unsigned ticks) { for (unsigned i = 0; i < ticks; ++i) { seq_tick(emit); ++now; } }
-static int is_on(const struct event *e) { return (e->b[0] & 0xf0) == 0x90 && e->n == 3 && e->b[2]; }
-static int is_off(const struct event *e) { return (e->b[0] & 0xf0) == 0x80; }
-static void put(unsigned step, unsigned note, unsigned gate)
-{ uint8_t n = (uint8_t)note; CHECK(seq_step_set(0, step, &n, 1, 100, gate) == 0); }
-
-/* 1. Clock on every 4th tick, ons only on step boundaries, order offs/clock/ons. */
-static void test_clock_and_order(void)
+static void tick1(void)
 {
-    reset();
-    for (unsigned s = 0; s < 16; ++s) put(s, 60 + s % 5, s % 2 ? 24 : 12);
-    seq_start(emit);
-    CHECK(count == 1 && events[0].b[0] == 0xfa && events[0].ports == SEQ_PORTS_ALL);
-    unsigned first = count;
-    run(16 * 24 * 4);
-    CHECK(count > first + 1 && events[first].b[0] == 0xf8 && events[first].tick == 0);
-    CHECK(is_on(&events[first + 1]) && events[first + 1].tick == 0 && events[first + 1].b[1] == 60);
-    unsigned clock_ticks = 0;
-    for (unsigned t = 0; t < 16 * 24 * 4; ++t) {
-        unsigned phase = 0, clock_here = 0;     /* 0 offs, 1 clock, 2 ons */
-        for (unsigned i = first; i < count; ++i) {
-            const struct event *e = &events[i];
-            if (e->tick != t) continue;
-            if (e->b[0] == 0xf8) { CHECK(phase <= 1); phase = 1; ++clock_here; }
-            else if (is_off(e)) CHECK(phase == 0);
-            else if (is_on(e)) { CHECK(t % 24 == 0); phase = 2; }
-            else CHECK(0);
-        }
-        CHECK(clock_here == (t % 4 == 0));
-        clock_ticks += clock_here;
-    }
-    CHECK(clock_ticks == 16 * 24);
-    CHECK(double_on == 0 && orphan_off == 0);
+    now = seq_ticks(); in_tick = 1; seq_tick(); in_tick = 0;
 }
-
-/* 2. The note-off arrives exactly gate ticks after its note-on. */
-static void test_gate(void)
+static void run(unsigned n) { while (n--) tick1(); }
+/* Run until tick t has been produced. */
+static void run_to(uint32_t t) { while (seq_running() && seq_ticks() <= t) tick1(); }
+static int is_on(const struct msg *m) { return m->n == 3 && (m->b[0] & 0xf0) == 0x90; }
+static int is_off(const struct msg *m) { return m->n == 3 && (m->b[0] & 0xf0) == 0x80; }
+/* Ticks of the note-ons of a note (-1 any) on a channel (-1 any). */
+static unsigned on_ticks(int channel, int note, uint32_t *ticks, unsigned room)
 {
-    static const unsigned gates[] = {1, 2, 11, 12, 23, 24, 25, 47, 95, 96};
-    for (unsigned g = 0; g < sizeof gates / sizeof gates[0]; ++g) {
-        reset();
-        put(0, 64, gates[g]);
-        seq_start(emit);
-        run(16 * 24 * 3);
-        unsigned pairs = 0;
-        for (unsigned i = 0; i < count; ++i) {
-            if (!is_on(&events[i])) continue;
-            unsigned j = i + 1;
-            while (j < count && !(is_off(&events[j]) && events[j].b[1] == 64)) ++j;
-            if (j == count) continue;       /* still sounding at the end of the run */
-            CHECK(events[j].tick - events[i].tick == gates[g]);
-            ++pairs;
-        }
-        CHECK(pairs >= 2);
-        CHECK(double_on == 0 && orphan_off == 0);
-    }
-}
-
-/* 3. Lengths 1, 16, 17, 128 wrap to step 0. */
-static void test_lengths(void)
-{
-    static const unsigned lengths[] = {1, 16, 17, 128};
-    for (unsigned l = 0; l < 4; ++l) {
-        reset();
-        for (unsigned s = 0; s < SEQ_STEPS; ++s) put(s, s, 6);
-        seq_set_length(0, lengths[l]);
-        CHECK(seq_track(0)->length == lengths[l]);
-        seq_start(emit);
-        unsigned steps = lengths[l] * 3 + 5;
-        for (unsigned k = 0; k < steps; ++k) {
-            CHECK(seq_position(0) == k % lengths[l]);
-            run(24);
-        }
-        unsigned k = 0;
-        for (unsigned i = 0; i < count; ++i) {
-            if (!is_on(&events[i])) continue;
-            CHECK(events[i].b[1] == k % lengths[l]);
-            CHECK(events[i].tick == k * 24);
-            ++k;
-        }
-        CHECK(k == steps);
-    }
-    reset();
-    seq_set_length(0, 0); CHECK(seq_track(0)->length == 1);
-    seq_set_length(0, 500); CHECK(seq_track(0)->length == 128);
-}
-
-/* 4. A sounding note that starts again is released first. */
-static void test_retrigger(void)
-{
-    reset();
-    put(0, 60, 48); put(1, 60, 48);
-    seq_start(emit);
-    run(24 * 2 + 1);
-    unsigned at = 0, seen = 0;
+    unsigned n = 0;
     for (unsigned i = 0; i < count; ++i)
-        if (events[i].tick == 24 && (is_on(&events[i]) || is_off(&events[i]))) {
-            if (!seen) CHECK(is_off(&events[i]) && events[i].b[1] == 60);
-            else CHECK(is_on(&events[i]) && events[i].b[1] == 60);
-            ++seen; at = i;
+        if (is_on(&msgs[i]) && (channel < 0 || (msgs[i].b[0] & 15) == channel) && (note < 0 || msgs[i].b[1] == note)) {
+            if (n < room) ticks[n] = msgs[i].tick;
+            ++n;
         }
-    CHECK(seen == 2 && at > 0);
-    CHECK(double_on == 0 && orphan_off == 0);
-    seq_stop(emit);
-    CHECK(held_total() == 0 && ons == offs);
+    return n;
+}
+static unsigned off_ticks(int note, uint32_t *ticks, unsigned room)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (is_off(&msgs[i]) && (note < 0 || msgs[i].b[1] == note)) { if (n < room) ticks[n] = msgs[i].tick; ++n; }
+    return n;
+}
+static unsigned ons_of(int note) { return on_ticks(-1, note, NULL, 0); }
+#define EXPECT_ONS(note, ...) do { uint32_t want_[] = {__VA_ARGS__}, got_[64]; unsigned n_ = on_ticks(-1, note, got_, 64); \
+    CHECK(n_ == sizeof want_ / sizeof *want_); \
+    for (unsigned i_ = 0; i_ < n_ && i_ < sizeof want_ / sizeof *want_; ++i_) CHECK(got_[i_] == want_[i_]); } while (0)
+static void clean(void)
+{
+    CHECK(!double_on && !orphan_off && !stray && !bad_message);
+}
+static void stop_clean(void)
+{
+    seq_stop();
+    CHECK(held_total() == 0 && seq_sounding() == 0 && ons == offs);
+    clean();
 }
 
-/* 5. Stop releases everything; long randomised run with edits keeps one
- * note-off per note-on, on the note-on's own channel and ports. */
+/* ---- Pool accounting: lists sorted, counted, disjoint; nothing leaks ---- */
+static void audit(void)
+{
+    static uint8_t seen[SEQ_EVENTS];
+    unsigned used = 0, bad = 0;
+    memset(seen, 0, sizeof seen);
+    for (unsigned sq = 0; sq < SEQ_SEQUENCES; ++sq)
+        for (unsigned t = 0; t < SEQ_TRACKS; ++t) {
+            const struct seq_pattern *p = seq_pattern(t, sq);
+            unsigned n = 0, step = 0, notes = 0, locks = 0;
+            for (unsigned id = seq_first(t, sq); id != SEQ_NIL && n <= SEQ_EVENTS; id = seq_event(id)->next, ++n) {
+                const struct seq_event *e = seq_event(id);
+                unsigned s = e->step & 127U;
+                if (id >= SEQ_EVENTS || seen[id]) { ++bad; break; }
+                seen[id] = 1;
+                if (s < step) ++bad;
+                if (s != step || !n) notes = locks = 0;
+                step = s;
+                if (e->note >= 128) { ++locks; bad += notes != 0; }
+                else { ++notes; bad += !e->velocity || seq_find(t, sq, s, e->note) != id; }
+                bad += notes > SEQ_STEP_NOTES || locks > SEQ_STEP_LOCKS;
+            }
+            bad += n != p->count || !p->length || p->length > 128;
+            used += n;
+        }
+    CHECK(bad == 0);
+    CHECK(used + seq_free_events() + seq_undo_events() == SEQ_EVENTS);
+}
+
 static unsigned rng = 12345;
-static unsigned rnd(unsigned n) { rng = rng * 1103515245U + 12345U; return (rng >> 16) % n; }
-static void test_stop_and_random(void)
+static unsigned rnd(unsigned n) { rng = rng * 1103515245U + 12345U; return (rng >> 8) % n; }
+static const unsigned rates[] = {96, 64, 48, 32, 24, 16, 12, 8};
+static unsigned add(unsigned t, unsigned step, unsigned note, unsigned gate)
 {
-    reset();
-    uint8_t chord[4] = {60, 64, 67, 71};
-    CHECK(seq_step_set(0, 0, chord, 4, 90, 96) == 0);
-    put(1, 50, 96); put(2, 52, 30);
-    seq_start(emit);
-    run(24 * 3 + 5);
-    CHECK(held_total() > 0);
-    seq_stop(emit);
-    CHECK(held_total() == 0 && seq_sounding() == 0);
-    CHECK(events[count - 1].b[0] == 0xfc);
-    unsigned before = count;
-    seq_stop(emit);                         /* stopping twice sends nothing */
-    CHECK(count == before);
+    unsigned id = seq_note_add(t, seq_current(t), step, note, 100, gate);
+    CHECK(id != SEQ_NIL);
+    return id;
+}
+static void change(unsigned t, unsigned id, int nudge, int ratchet, int cond)
+{ seq_note_change(t, seq_current(t), id, -1000, -1000, nudge, ratchet, cond); }
 
-    for (unsigned round = 0; round < 20; ++round) {
-        reset();
-        rng = 1000U + round;
-        for (unsigned s = 0; s < SEQ_STEPS; ++s)
-            if (rnd(3)) {
-                uint8_t notes[4]; unsigned n = 1 + rnd(4);
-                for (unsigned i = 0; i < n; ++i) notes[i] = (uint8_t)(36 + rnd(24));
-                CHECK(seq_step_set(0, s, notes, n, 1 + rnd(127), 1 + rnd(96)) == 0);
-            }
-        seq_set_length(0, 1 + rnd(128));
-        seq_start(emit);
-        for (unsigned t = 0; t < 40000; ++t) {
-            seq_tick(emit); ++now;
-            switch (rnd(400)) {
-            case 0: seq_set_length(0, 1 + rnd(128)); break;
-            case 1: seq_set_channel(0, rnd(16)); break;
-            case 2: seq_step_clear(0, rnd(SEQ_STEPS)); break;
-            case 3: { uint8_t n = (uint8_t)(rnd(128)); (void)seq_step_set(0, rnd(SEQ_STEPS), &n, 1, 100, 1 + rnd(96)); break; }
-            case 4: (void)seq_step_add_note(0, rnd(SEQ_STEPS), rnd(128)); break;
-            case 5: seq_step_gate(0, rnd(SEQ_STEPS), rnd(200)); break;
-            case 6: seq_set_ports(0, rnd(4)); break;
-            case 7: if (!rnd(10)) { seq_stop(emit); CHECK(held_total() == 0); seq_start(emit); } break;
-            case 8: if (!rnd(10)) seq_start(emit); break;   /* restart while running */
-            default: break;
-            }
-            CHECK(seq_sounding() <= SEQ_VOICES);
-        }
-        seq_stop(emit);
-        CHECK(held_total() == 0 && seq_sounding() == 0);
-        CHECK(double_on == 0 && orphan_off == 0);
-        CHECK(ons == offs && ons > 1000);
+/* ---- Tests ---- */
+static void test_gate_codes(void)
+{
+    CHECK(seq_gate_ticks(0) == 1 && seq_gate_ticks(1) == 1 && seq_gate_ticks(96) == 96);
+    CHECK(seq_gate_ticks(97) == 108 && seq_gate_ticks(255) == 2004);
+    CHECK(seq_gate_code(0) == 1 && seq_gate_code(96) == 96 && seq_gate_code(108) == 97 && seq_gate_code(5000) == 255);
+    for (unsigned t = 1; t <= 2004; ++t) {
+        unsigned got = seq_gate_ticks(seq_gate_code(t));
+        CHECK(got + 6 >= t && got <= t + 6);
     }
-    /* Ticks while stopped send nothing. */
-    before = count; run(100); CHECK(count == before);
+    for (unsigned c = 1; c < 256; ++c) CHECK(seq_gate_code(seq_gate_ticks(c)) == c);
 }
 
-/* 6. Four notes on one step start on the same tick. */
-static void test_chord(void)
-{
-    reset();
-    uint8_t chord[4] = {48, 55, 60, 64};
-    CHECK(seq_step_set(0, 3, chord, 4, 77, 20) == 0);
-    CHECK(seq_step(0, 3)->count == 4);
-    uint8_t five[5] = {1, 2, 3, 4, 5};
-    CHECK(seq_step_set(0, 4, five, 5, 100, 12) == -1);
-    CHECK(seq_step_add_note(0, 3, 70) == -1);
-    CHECK(seq_step_add_note(0, 3, 55) == 0 && seq_step(0, 3)->count == 4);  /* duplicate */
-    uint8_t dup[3] = {50, 50, 51};
-    CHECK(seq_step_set(0, 5, dup, 3, 100, 12) == 0 && seq_step(0, 5)->count == 2);
-    seq_start(emit);
-    run(16 * 24);
-    unsigned seen = 0;
-    for (unsigned i = 0; i < count; ++i)
-        if (is_on(&events[i])) {
-            if (events[i].b[1] == 50 || events[i].b[1] == 51) continue;
-            CHECK(events[i].tick == 3 * 24 && events[i].b[1] == chord[seen] && events[i].b[2] == 77);
-            ++seen;
-        }
-    CHECK(seen == 4);
-    CHECK(double_on == 0 && orphan_off == 0);
-}
-
-/* Defaults from the design. */
 static void test_defaults(void)
-{
-    reset();
-    const struct seq_track *t = seq_track(0);
-    CHECK(t->length == 16 && t->channel == 0 && t->ports == (SEQ_PORT_DIN | SEQ_PORT_USB));
-    for (unsigned s = 0; s < SEQ_STEPS; ++s)
-        CHECK(t->step[s].count == 0 && t->step[s].gate == 12 && t->step[s].velocity == 100);
-    CHECK(!seq_running() && seq_position(0) == 0);
-    seq_set_channel(0, 9); put(0, 60, 12);
-    seq_start(emit); run(1);
-    CHECK(count == 3 && events[2].b[0] == 0x99 && events[2].b[1] == 60 && events[2].b[2] == 100);
-    seq_set_channel(0, 3); run(12);            /* off goes to the old channel */
-    unsigned old_channel_off = 0;
-    for (unsigned i = 0; i < count; ++i) old_channel_off += events[i].b[0] == 0x89 && events[i].tick == 12;
-    CHECK(old_channel_off == 1 && held_total() == 0);
-    seq_set_ports(0, SEQ_PORT_DIN); seq_stop(emit); seq_start(emit); run(1);
-    CHECK(events[count - 1].ports == SEQ_PORT_DIN && events[count - 1].b[0] == 0x93);
-    seq_stop(emit);
-    CHECK(held_total() == 0);
-}
-
-
-/* ---- M2: 16 tracks ---- */
-static void putt(unsigned t, unsigned step, unsigned note, unsigned gate)
-{ uint8_t n = (uint8_t)note; CHECK(seq_step_set(t, step, &n, 1, 100, gate) == 0); }
-static unsigned ch_of(const struct event *e) { return e->b[0] & 15U; }
-
-/* The default track setup of the design. */
-static void test_track_defaults(void)
 {
     reset();
     static const char *const names[SEQ_TRACKS] = {"S-1 #1", "S-1 #2", "T-8 DRUMS", "T-8 BASS", "P-6 PADS",
@@ -279,326 +171,1025 @@ static void test_track_defaults(void)
     static const unsigned channels[SEQ_TRACKS] = {1, 2, 10, 3, 11, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16};
     for (unsigned t = 0; t < SEQ_TRACKS; ++t) {
         const struct seq_track *k = seq_track(t);
-        CHECK(!strcmp(k->name, names[t]));
-        CHECK(k->channel + 1U == channels[t]);
-        CHECK(k->length == 16 && k->rate == 24 && k->ports == SEQ_PORTS_ALL && k->colour == t);
-        CHECK(((k->flags & SEQ_FLAG_DRUM) != 0) == (t == 2 || t == 4));
-        CHECK(!(k->flags & SEQ_FLAG_MUTED));
+        CHECK(!strcmp(k->name, names[t]) && k->channel + 1U == channels[t] && k->colour == t);
+        CHECK(k->ports == (SEQ_PORT_DIN | SEQ_PORT_USB) && !k->lane_mutes);
+        CHECK(((k->flags & SEQ_FLAG_DRUM) != 0) == (t == 2 || t == 4) && !(k->flags & SEQ_FLAG_MUTED));
         CHECK(k->pad_base == (t == 4 ? 48 : 36));
+        for (unsigned s = 0; s < SEQ_SEQUENCES; ++s) {
+            const struct seq_pattern *p = seq_pattern(t, s);
+            CHECK(p->length == 16 && p->rate == 24 && !p->count && p->head == SEQ_NIL);
+        }
+        CHECK(seq_current(t) == 0 && seq_queued(t) == -1 && seq_position(t) == 0);
+        CHECK(seq_scene_get(t, 3) == t);
     }
-    CHECK(seq_track(SEQ_TRACKS) == NULL && seq_step(SEQ_TRACKS, 0) == NULL && seq_step(0, SEQ_STEPS) == NULL);
-    CHECK(seq_swing() == 0 && seq_mute_quantise() == SEQ_MUTE_INSTANT && seq_clock_ports() == SEQ_PORTS_ALL);
+    CHECK(seq_free_events() == SEQ_EVENTS && !seq_running() && !seq_can_undo() && !seq_free());
+    CHECK(seq_track(SEQ_TRACKS) == NULL && seq_event(SEQ_NIL) == NULL && seq_pattern(16, 0) == NULL);
+    CHECK(seq_record_grid() == 24 && seq_record_strength() == 100 && seq_swing() == 0);
+    CHECK(seq_clock_ports() == (SEQ_PORT_DIN | SEQ_PORT_USB) && seq_change() == SEQ_CHANGE_END);
+    CHECK(seq_first(0, 16) == SEQ_NIL && seq_note_add(0, 0, 128, 1, 1, 1) == SEQ_NIL && seq_note_add(0, 0, 0, 128, 1, 1) == SEQ_NIL);
     seq_set_name(8, "LONG NAME OVER 12"); CHECK(!strcmp(seq_track(8)->name, "LONG NAME OV"));
     seq_set_name(8, "A\tB"); CHECK(!strcmp(seq_track(8)->name, "A_B"));
-    seq_set_drum(9, 1); CHECK(seq_track(9)->flags & SEQ_FLAG_DRUM);
-    seq_set_drum(9, 0); CHECK(!(seq_track(9)->flags & SEQ_FLAG_DRUM));
+    seq_set_colour(8, 3); seq_set_arp(8, 200); seq_set_pad_base(8, 300);
+    CHECK(seq_track(8)->colour == 3 && seq_track(8)->arp == 200 && seq_track(8)->pad_base == 127);
+    uint32_t r = seq_revision(); seq_set_length(0, 0, 500); CHECK(seq_revision() != r && seq_pattern(0, 0)->length == 128);
+    seq_set_length(0, 0, 0); CHECK(seq_pattern(0, 0)->length == 1);
+    CHECK(seq_set_rate(0, 0, 25) == -1 && seq_set_rate(16, 0, 24) == -1 && seq_set_rate(0, 0, 8) == 0);
+    r = seq_revision(); seq_transpose(99); CHECK(seq_revision() == r && seq_transposition() == 36);
 }
 
-/* 16 tracks, each on its own channel with its own length, wrap on their own. */
-static void test_multitrack(void)
+static void test_timing(void)
 {
+    /* Every rate and several lengths: ons on the step grid, offs a gate later. */
+    for (unsigned r = 0; r < 8; ++r)
+        for (unsigned len = 1; len <= 128; len += len < 3 ? 1 : 41) {
+            reset();
+            CHECK(!seq_set_rate(0, 0, rates[r]));
+            seq_set_length(0, 0, len);
+            for (unsigned s = 0; s < len; ++s) add(0, s, s, 3);
+            seq_start();
+            CHECK(count == 1 && msgs[0].b[0] == 0xfa && msgs[0].ports == 3);
+            unsigned steps = len * 2 + 3;
+            for (unsigned k = 0; k < steps; ++k) {
+                CHECK(seq_position(0) == k % len && seq_position_tick(0) == 0 && seq_loops(0) == k / len);
+                run(rates[r]);
+            }
+            unsigned k = 0;
+            for (unsigned i = 0; i < count; ++i)
+                if (is_on(&msgs[i])) { CHECK(msgs[i].b[1] == k % len && msgs[i].tick == k * rates[r]); ++k; }
+                else if (is_off(&msgs[i])) CHECK(msgs[i].tick == (k - 1) * rates[r] + 3);
+            CHECK(k == steps);
+            stop_clean();
+            CHECK(msgs[count - 1].b[0] == 0xfc && seq_ticks() == 0);
+        }
+    /* Order inside a tick: note-offs, clock, note-ons. */
     reset();
-    unsigned length[SEQ_TRACKS];
-    for (unsigned t = 0; t < SEQ_TRACKS; ++t) {
-        length[t] = 1 + (t * 7U + 3U) % 40U;
-        seq_set_length(t, length[t]);
-        seq_set_channel(t, t);
-        for (unsigned s = 0; s < length[t]; ++s) putt(t, s, 20 + s, 3);
-    }
-    seq_start(emit);
-    unsigned ticks = 24 * 200;
-    run(ticks);
-    unsigned k[SEQ_TRACKS] = {0};
-    for (unsigned i = 0; i < count; ++i) {
-        const struct event *e = &events[i];
-        if (!is_on(e)) continue;
-        unsigned t = ch_of(e);
-        CHECK(e->tick == k[t] * 24U);
-        CHECK(e->b[1] == 20 + k[t] % length[t]);
-        ++k[t];
-    }
-    for (unsigned t = 0; t < SEQ_TRACKS; ++t) CHECK(k[t] == 200);
-    for (unsigned t = 0; t < SEQ_TRACKS; ++t) CHECK(seq_position(t) == 200 % length[t]);
-    CHECK(double_on == 0 && orphan_off == 0);
-    seq_stop(emit);
-    CHECK(held_total() == 0 && ons == offs);
-}
-
-/* Step resolution per track. */
-static void test_rates(void)
-{
-    static const unsigned rates[] = {96, 64, 48, 32, 24, 16, 12, 8};
-    reset();
-    for (unsigned r = 0; r < 8; ++r) {
-        CHECK(seq_set_rate(r, rates[r]) == 0 && seq_track(r)->rate == rates[r]);
-        seq_set_channel(r, r);
-        for (unsigned s = 0; s < 16; ++s) putt(r, s, 60, 4);
-    }
-    CHECK(seq_set_rate(0, 25) == -1 && seq_set_rate(0, 0) == -1 && seq_set_rate(SEQ_TRACKS, 24) == -1);
-    CHECK(seq_track(0)->rate == 96);
-    seq_start(emit);
-    run(96 * 16);
-    unsigned k[8] = {0};
+    add(0, 0, 60, 24); add(0, 1, 62, 24);
+    seq_start(); clear_log(); run(25);
+    unsigned phase = 0, t24 = 0;
     for (unsigned i = 0; i < count; ++i)
-        if (is_on(&events[i])) { unsigned t = ch_of(&events[i]); CHECK(events[i].tick == k[t] * rates[t]); ++k[t]; }
-    for (unsigned r = 0; r < 8; ++r) CHECK(k[r] == 96U * 16U / rates[r]);
-    /* Changing the rate while playing: a step already past the new length
-     * moves on at the next tick and nothing fires twice. */
+        if (msgs[i].tick == 24) {
+            unsigned p = is_off(&msgs[i]) ? 0 : msgs[i].n == 1 ? 1 : 2;
+            CHECK(p >= phase); phase = p; ++t24;
+        }
+    CHECK(t24 == 3);
+    unsigned before = count; seq_stop(); CHECK(count == before + 2);
+    before = count; seq_stop(); CHECK(count == before);
+    run(50); CHECK(count == before);
+    /* Long gates. */
     reset();
-    for (unsigned s = 0; s < 16; ++s) putt(0, s, 40 + s, 2);
-    seq_start(emit);
-    run(20);                                /* step 0, tick 20 of 24 */
-    CHECK(seq_set_rate(0, 12) == 0);
-    run(1);                                 /* step 0 ends here */
-    CHECK(seq_position(0) == 1);
-    run(12 * 4);
-    unsigned seen = 0;
-    for (unsigned i = 0; i < count; ++i)
-        if (is_on(&events[i])) { CHECK(events[i].b[1] == 40 + seen); ++seen; }
-    CHECK(seen == 5 && double_on == 0 && orphan_off == 0);
+    seq_set_length(0, 0, 128);
+    add(0, 0, 60, 2004);
+    seq_start(); run(2100);
+    uint32_t off[4]; CHECK(off_ticks(60, off, 4) == 1 && off[0] == 2004);
+    stop_clean();
+    /* A new project while playing ends the run properly. */
+    reset(); add(0, 0, 60, 96); seq_start(); run(3); seq_init(); CHECK(!seq_running() && msgs[count - 1].b[0] == 0xfc); stop_clean();
+    /* Clock ports. */
+    reset(); seq_set_clock_ports(SEQ_PORT_BLE); add(0, 0, 60, 6); seq_start(); run(48); seq_stop();
+    unsigned rt = 0;
+    for (unsigned i = 0; i < count; ++i) if (msgs[i].n == 1) { CHECK(msgs[i].ports == 4); ++rt; } else CHECK(msgs[i].ports == 3);
+    CHECK(rt == 14);
+    reset(); seq_set_clock_ports(0); add(0, 0, 60, 6); seq_start(); run(48); seq_stop();
+    CHECK(count == 2);
+    /* Rate change while running: positions stay locked to the grid. */
+    reset();
+    for (unsigned s = 0; s < 16; ++s) add(0, s, 40 + s, 2);
+    seq_start(); run(48); CHECK(!seq_set_rate(0, 0, 12));
+    CHECK(seq_position(0) == 4);
+    run(24);
+    EXPECT_ONS(44, 48); EXPECT_ONS(45, 60);
+    seq_set_length(0, 0, 2); CHECK(seq_position(0) == 0);   /* 72 / 12 = step 6 of 2 */
+    stop_clean();
 }
 
-/* Swing: odd 1/16 steps late by 0/2/4/6/8/12 ticks, odd 1/8 steps by twice
- * that, other rates straight. Clock stays on its grid. */
-static void test_swing(void)
+static void test_editing(void)
 {
-    static const unsigned offset[SEQ_SWINGS] = {0, 2, 4, 6, 8, 12};
-    static const unsigned percent[SEQ_SWINGS] = {50, 54, 58, 62, 66, 75};
+    reset();
+    for (unsigned n = 0; n < 16; ++n) add(0, 3, 40 + n, 12);
+    CHECK(seq_note_add(0, 0, 3, 99, 100, 12) == SEQ_NIL && seq_step_notes(0, 0, 3) == 16);
+    unsigned id = seq_note_add(0, 0, 3, 45, 7, 200);
+    CHECK(id != SEQ_NIL && seq_step_notes(0, 0, 3) == 16 && seq_event(id)->velocity == 7);
+    CHECK(seq_pattern(0, 0)->count == 16 && seq_find(0, 0, 3, 45) == id && seq_find(0, 0, 4, 45) == SEQ_NIL);
+    add(0, 1, 30, 5); add(0, 9, 45, 5); add(0, 127, 45, 5);
+    CHECK(seq_step_first(0, 0, 0) == SEQ_NIL && seq_event(seq_first(0, 0))->note == 30);
+    uint32_t mask[4];
+    seq_used(0, 0, -1, mask); CHECK(mask[0] == ((1U << 1) | (1U << 3) | (1U << 9)) && !mask[1] && mask[3] == 0x80000000U);
+    seq_used(0, 0, 45, mask); CHECK(mask[0] == ((1U << 3) | (1U << 9)));
+    seq_note_change(0, 0, id, 500, 9999, -100, 9, 999);
+    CHECK(seq_event(id)->velocity == 127 && seq_gate_ticks(seq_event(id)->gate) == 2004);
+    CHECK(seq_event_nudge(id) == -24 && seq_event_ratchet(id) == 4 && seq_event(id)->cond == SEQ_COND_LAST);
+    seq_note_change(0, 0, id, -1000, -1000, 100, -1000, -1000);
+    CHECK(seq_event_nudge(id) == 23 && seq_event_ratchet(id) == 4 && seq_event(id)->velocity == 127);
+    seq_note_change(0, 0, id, 0, 0, -1000, 0, -5);
+    CHECK(seq_event(id)->velocity == 1 && seq_gate_ticks(seq_event(id)->gate) == 1 && seq_event_ratchet(id) == 1 && !seq_event(id)->cond);
+    unsigned lock = seq_lock_set(0, 0, 3, 5, 200, 99, 0);
+    CHECK(lock != SEQ_NIL && seq_event(lock)->velocity == 127 && seq_event_nudge(lock) == 23);
+    CHECK(seq_step_first(0, 0, 3) == lock && seq_step_locks(0, 0, 3) == 1 && seq_lock_get(0, 0, 3, 5) == 127);
+    CHECK(seq_lock_get(0, 0, 3, 6) == -1 && seq_lock_set(0, 0, 3, 40, 1, 0, 0) == SEQ_NIL);
+    seq_note_change(0, 0, lock, 3, 3, 3, 3, 3); CHECK(seq_event(lock)->velocity == 127);
+    CHECK(seq_lock_set(0, 0, 3, 5, 9, 23, 0) == lock && seq_lock_get(0, 0, 3, 5) == 9);
+    CHECK(seq_lock_set(0, 0, 3, 5, 8, 2, 0) != lock && seq_step_locks(0, 0, 3) == 2 && seq_lock_get(0, 0, 3, 5) == 8);
+    CHECK(seq_lock_set(0, 0, 3, 5, 77, 7, 1) != SEQ_NIL && seq_step_locks(0, 0, 3) == 1 && seq_lock_get(0, 0, 3, 5) == 77);
+    for (unsigned s = 0; s < SEQ_SLOTS; ++s) for (unsigned o = 0; o < 2; ++o) (void)seq_lock_set(0, 0, 3, s, 1, o, 0);
+    CHECK(seq_step_locks(0, 0, 3) == SEQ_STEP_LOCKS);
+    CHECK(seq_step_notes(0, 0, 3) == 16);
+    audit();
+    seq_remove(0, 0, seq_find(0, 0, 9, 45)); CHECK(seq_step_first(0, 0, 9) == SEQ_NIL);
+    seq_remove(0, 0, SEQ_NIL); seq_remove(0, 0, 9000);
+    seq_lane_clear(0, 0, 45); CHECK(seq_step_notes(0, 0, 127) == 0 && seq_step_notes(0, 0, 3) == 15);
+    seq_lock_clear(0, 0, 5); CHECK(seq_lock_get(0, 0, 3, 5) == -1);
+    seq_step_clear(0, 0, 3); CHECK(seq_step_first(0, 0, 3) == SEQ_NIL && seq_pattern(0, 0)->count == 1);
+    seq_pattern_clear(0, 0); CHECK(seq_first(0, 0) == SEQ_NIL && seq_free_events() == SEQ_EVENTS);
+    audit();
+}
+
+static void test_swing_nudge(void)
+{
+    static const unsigned off[] = {0, 2, 4, 6, 8, 12}, percent[] = {50, 54, 58, 62, 66, 75};
     for (unsigned w = 0; w < SEQ_SWINGS; ++w) {
         reset();
-        seq_set_swing(w);
-        CHECK(seq_swing() == w && seq_swing_percent(w) == percent[w]);
-        CHECK(seq_set_rate(1, 48) == 0 && seq_set_rate(2, 16) == 0 && seq_set_rate(3, 12) == 0);
-        for (unsigned t = 0; t < 4; ++t) {
-            seq_set_channel(t, t);
-            for (unsigned s = 0; s < 16; ++s) putt(t, s, 60, 1);
-        }
-        seq_start(emit);
-        run(48 * 16);
-        unsigned k[4] = {0}, rate[4] = {24, 48, 16, 12};
-        for (unsigned i = 0; i < count; ++i) {
-            const struct event *e = &events[i];
-            if (e->b[0] == 0xf8) CHECK(e->tick % 4 == 0);
-            if (!is_on(e)) continue;
-            unsigned t = ch_of(e), late = (k[t] & 1U) ? (t == 0 ? offset[w] : t == 1 ? 2 * offset[w] : 0) : 0;
-            CHECK(e->tick == (k[t] % 16U) * rate[t] + (k[t] / 16U) * 16U * rate[t] + late);
-            CHECK(seq_swing_offset(t, k[t] % 16U) == late);
-            ++k[t];
-        }
-        CHECK(k[0] == 32 && k[1] == 16 && k[2] == 48 && k[3] == 64);
-        CHECK(double_on == 0 && orphan_off == 0 && clocks == 48 * 16 / 4);
+        seq_set_swing(w); CHECK(seq_swing() == w && seq_swing_percent(w) == percent[w]);
+        CHECK(!seq_set_rate(1, 0, 48) && !seq_set_rate(2, 0, 16));
+        for (unsigned t = 0; t < 3; ++t) { seq_set_channel(t, t); for (unsigned s = 0; s < 16; ++s) add(t, s, 60, 1); }
+        seq_start(); run(48 * 16);
+        unsigned k[3] = {0}, rate[3] = {24, 48, 16};
+        for (unsigned i = 0; i < count; ++i)
+            if (is_on(&msgs[i])) {
+                unsigned t = msgs[i].b[0] & 15, late = (k[t] & 1) ? (t == 0 ? off[w] : t == 1 ? 2 * off[w] : 0) : 0;
+                CHECK(msgs[i].tick == k[t] * rate[t] + late); ++k[t];
+            }
+        CHECK(k[0] == 32 && k[1] == 16 && k[2] == 48);
+        stop_clean();
     }
-    reset(); seq_set_swing(99); CHECK(seq_swing() == SEQ_SWINGS - 1);
-    CHECK(seq_swing_percent(99) == 75);
-    /* Swing changes at random moments: every step still fires exactly once,
-     * inside its own step. */
+    /* Swing changed at random while playing: every step still sounds once. */
     reset();
-    for (unsigned s = 0; s < 16; ++s) putt(0, s, 60 + s % 2, 1);
-    seq_start(emit);
-    rng = 77;
-    for (unsigned t = 0; t < 24 * 400; ++t) { if (!rnd(7)) seq_set_swing(rnd(SEQ_SWINGS)); seq_tick(emit); ++now; }
+    for (unsigned s = 0; s < 16; ++s) add(0, s, 60 + s % 2, 1);
+    seq_start();
+    for (unsigned t = 0; t < 24 * 400; ++t) { if (!rnd(7)) seq_set_swing(rnd(SEQ_SWINGS)); tick1(); }
     unsigned k = 0;
     for (unsigned i = 0; i < count; ++i)
-        if (is_on(&events[i])) {
-            CHECK(events[i].tick / 24U == k && events[i].tick % 24U <= 12U);
-            CHECK(events[i].b[1] == 60 + k % 2);
-            ++k;
-        }
-    CHECK(k == 400 && double_on == 0 && orphan_off == 0);
+        if (is_on(&msgs[i])) { CHECK(msgs[i].tick / 24 == k && msgs[i].tick % 24 <= 12 && msgs[i].b[1] == 60 + k % 2); ++k; }
+    CHECK(k == 400);
+    stop_clean();
+    /* Nudge: late, early in the previous step, early on step 0 (tick 0 at the
+     * start, afterwards at the end of the previous pass). */
+    reset();
+    seq_set_length(0, 0, 4);
+    change(0, add(0, 0, 60, 2), -5, -1000, -1000);
+    change(0, add(0, 1, 61, 2), 7, -1000, -1000);
+    change(0, add(0, 2, 62, 2), -24, -1000, -1000);
+    seq_start(); run(96 * 3);
+    EXPECT_ONS(60, 0, 91, 187, 283); EXPECT_ONS(61, 31, 127, 223); EXPECT_ONS(62, 24, 120, 216);
+    stop_clean();
+    /* Clamped to the window of the step before and its own. */
+    reset();
+    CHECK(!seq_set_rate(0, 0, 8)); seq_set_length(0, 0, 4);
+    change(0, add(0, 1, 61, 1), -20, -1000, -1000);
+    change(0, add(0, 2, 62, 1), 20, -1000, -1000);
+    seq_start(); run(64);
+    EXPECT_ONS(61, 0, 32); EXPECT_ONS(62, 23, 55);
+    stop_clean();
+    /* One-step pattern with an early note: once per pass. */
+    reset(); seq_set_length(0, 0, 1);
+    change(0, add(0, 0, 60, 2), -3, -1000, -1000);
+    seq_start(); run(96);
+    EXPECT_ONS(60, 0, 21, 45, 69, 93);
+    stop_clean();
 }
 
-/* Instant mute: offs at mute time, nothing while muted, back on the next step. */
-static void test_mute_instant(void)
+static void test_ratchet(void)
 {
     reset();
-    for (unsigned s = 0; s < 16; ++s) putt(0, s, 50, 20);
-    putt(1, 0, 70, 96);
-    seq_set_channel(1, 1);
-    seq_start(emit);
-    run(30);                                /* step 1 note sounding (24..44) */
-    unsigned before = count;
-    seq_mute(emit, 0, 1);
-    CHECK(seq_muted(0) && !seq_mute_pending(0));
-    CHECK(count == before + 1 && is_off(&events[before]) && events[before].b[1] == 50 && events[before].tick == 30);
-    CHECK(held[0][0][50] == 0 && held[0][1][70] == 1);   /* other tracks keep playing */
-    run(24 * 3);
-    for (unsigned i = before + 1; i < count; ++i) CHECK(!(is_on(&events[i]) && ch_of(&events[i]) == 0));
-    seq_mute(emit, 0, 0);
-    CHECK(!seq_muted(0));
-    unsigned at = count;
-    run(24);
-    unsigned resumed = 0;
-    for (unsigned i = at; i < count; ++i) if (is_on(&events[i]) && ch_of(&events[i]) == 0) { CHECK(events[i].tick % 24 == 0); ++resumed; }
-    CHECK(resumed == 1);
-    seq_mute(emit, 0, 1); seq_mute(emit, 0, 1);  /* twice: no extra messages */
-    seq_stop(emit);
-    CHECK(held_total() == 0 && double_on == 0 && orphan_off == 0 && ons == offs);
-    /* Stopped: mute applies at once, the transport stays silent. */
-    reset(); seq_set_mute_quantise(SEQ_MUTE_BAR);
-    seq_mute(emit, 3, 1); CHECK(seq_muted(3) && !seq_mute_pending(3) && count == 0);
-}
-
-/* Quantised mutes: queued to the next step, beat or bar of the global grid. */
-static void test_mute_quantised(void)
-{
-    static const unsigned grid[SEQ_MUTE_MODES] = {1, 24, 96, 384};
-    for (unsigned q = SEQ_MUTE_STEP; q < SEQ_MUTE_MODES; ++q) {
+    change(0, add(0, 1, 60, 96), -1000, 4, -1000);
+    seq_start(); run(96);
+    EXPECT_ONS(60, 24, 30, 36, 42);
+    uint32_t o[8]; CHECK(off_ticks(60, o, 8) == 4);
+    for (unsigned i = 0; i < 4; ++i) CHECK(o[i] == 24 + i * 6 + 5);
+    stop_clean();
+    reset(); CHECK(!seq_set_rate(0, 0, 8));
+    change(0, add(0, 0, 60, 1), -1000, 3, -1000);
+    seq_start(); run(16); EXPECT_ONS(60, 0, 2, 4); stop_clean();
+    reset(); CHECK(!seq_set_rate(0, 0, 96));
+    change(0, add(0, 0, 60, 4), -1000, 2, -1000);
+    seq_start(); run(96); EXPECT_ONS(60, 0, 48);
+    CHECK(off_ticks(60, o, 8) == 2 && o[0] == 4 && o[1] == 52); stop_clean();
+    /* Muting stops the remaining hits; so do stop and release. */
+    for (unsigned how = 0; how < 3; ++how) {
         reset();
-        seq_set_mute_quantise(q);
-        CHECK(seq_mute_quantise() == q);
-        for (unsigned s = 0; s < 16; ++s) putt(0, s, 50, 30);  /* gate overlaps the next step */
-        seq_start(emit);
-        run(30);
-        seq_mute(emit, 0, 1);
-        CHECK(!seq_muted(0) && seq_mute_pending(0));
-        unsigned due = (30 + grid[q] - 1) / grid[q] * grid[q];
-        if (due == 30) due += grid[q];
-        while (now <= due) { CHECK(!seq_muted(0)); seq_tick(emit); ++now; }
-        CHECK(seq_muted(0) && !seq_mute_pending(0));
-        /* The mute's note-offs come first on that tick, before its clock. */
-        unsigned first = count;
-        for (unsigned i = 0; i < count; ++i) if (events[i].tick == due) { first = i; break; }
-        CHECK(first < count && is_off(&events[first]));
-        for (unsigned i = 0; i < count; ++i) {
-            if (is_on(&events[i])) CHECK(events[i].tick < due);
-            if (events[i].tick == due && events[i].b[0] == 0xf8) CHECK(i > first);
-        }
-        CHECK(held_total() == 0);
-        /* Unmute, then cancel a queued change by asking for the current state. */
-        seq_mute(emit, 0, 0); CHECK(seq_mute_pending(0));
-        seq_mute(emit, 0, 1); CHECK(!seq_mute_pending(0) && seq_muted(0));
-        run(grid[q] * 2); CHECK(seq_muted(0));
-        seq_mute(emit, 0, 0);
-        unsigned asked = now;
-        run(grid[q] + 24);
-        CHECK(!seq_muted(0));
-        unsigned first_on = 0;
-        for (unsigned i = 0; i < count; ++i) if (is_on(&events[i]) && events[i].tick >= asked) { first_on = events[i].tick; break; }
-        CHECK(first_on >= asked && first_on % 24 == 0 && first_on - asked <= grid[q] + 24);
-        seq_stop(emit);
-        CHECK(held_total() == 0 && double_on == 0 && orphan_off == 0 && ons == offs);
+        change(0, add(0, 0, 60, 96), -1000, 4, -1000);
+        seq_start(); run(7);
+        if (how == 0) seq_mute(0, 1); else if (how == 1) seq_release_track(0); else seq_stop();
+        CHECK(seq_sounding() == 0);
+        run(60); CHECK(ons_of(60) == 2);
+        stop_clean();
     }
-    /* A queued change is applied at stop; switching to INSTANT flushes it. */
-    reset(); seq_set_mute_quantise(SEQ_MUTE_BAR);
-    seq_start(emit); run(5);
-    seq_mute(emit, 2, 1); CHECK(seq_mute_pending(2));
-    seq_stop(emit); CHECK(seq_muted(2) && !seq_mute_pending(2));
-    seq_start(emit); run(5);
-    seq_mute(emit, 2, 0); CHECK(seq_mute_pending(2));
-    seq_set_mute_quantise(SEQ_MUTE_INSTANT); run(1);
-    CHECK(!seq_muted(2) && !seq_mute_pending(2));
-    seq_set_mute_quantise(77); CHECK(seq_mute_quantise() == SEQ_MUTE_INSTANT);
 }
 
-/* Two tracks on one channel playing the same note: off before the second on. */
-static void test_shared_channel(void)
+static void test_voices(void)
 {
     reset();
     seq_set_channel(1, 0);
-    putt(0, 0, 60, 48); putt(1, 0, 60, 48); putt(1, 1, 62, 12);
-    seq_start(emit);
-    run(100);
-    CHECK(double_on == 0 && orphan_off == 0);
-    unsigned order = 0;
-    for (unsigned i = 0; i < count; ++i)
-        if (events[i].tick == 0 && events[i].n == 3 && events[i].b[1] == 60) {
-            CHECK(order == 1 ? is_off(&events[i]) : is_on(&events[i]));
-            ++order;
-        }
-    CHECK(order == 3);
-    seq_stop(emit);
-    CHECK(held_total() == 0 && seq_sounding() == 0);
+    add(0, 0, 60, 48); add(1, 0, 60, 48); add(1, 1, 60, 48);
+    seq_start(); run(100); CHECK(ons == 6 && offs == 6); stop_clean();    /* two ports */
+    /* More notes than voices: the ones closest to their end go first. */
+    reset();
+    for (unsigned t = 0; t < 8; ++t) {
+        seq_set_channel(t, t);
+        for (unsigned n = 0; n < 16; ++n) add(t, 0, 40 + n, t == 0 ? 200 : 1500);
+    }
+    seq_start(); run(1);
+    CHECK(seq_sounding() == SEQ_VOICES && seq_track_sounding(0) == 0);
+    stop_clean();
+    /* Settings changes end sounding notes where they started. */
+    for (unsigned how = 0; how < 2; ++how) {
+        reset(); add(0, 0, 60, 96); seq_start(); run(3); clear_log();
+        if (how) seq_set_ports(0, SEQ_PORT_DIN); else seq_set_channel(0, 9);
+        CHECK(count == 1 && is_off(&msgs[0]) && msgs[0].b[0] == 0x80 && msgs[0].ports == 3);
+        stop_clean();
+    }
+    reset(); seq_set_ports(0, 0); add(0, 0, 60, 6); seq_start(); run(30); CHECK(!ons); stop_clean();
 }
 
-/* Clock, Start and Stop go only to the clock ports. */
-static void test_clock_ports(void)
+static void test_transpose(void)
 {
     reset();
-    seq_set_clock_ports(SEQ_PORT_DIN);
-    putt(0, 0, 60, 6);
-    seq_start(emit); run(48); seq_stop(emit);
-    unsigned realtime = 0;
-    for (unsigned i = 0; i < count; ++i)
-        if (events[i].n == 1) { CHECK(events[i].ports == SEQ_PORT_DIN); ++realtime; }
-        else CHECK(events[i].ports == SEQ_PORTS_ALL);
-    CHECK(realtime == 2 + 12);
-    reset();
-    seq_set_clock_ports(0);
-    putt(0, 0, 60, 6);
-    seq_start(emit); run(48); seq_stop(emit);
-    for (unsigned i = 0; i < count; ++i) CHECK(events[i].n == 3);
-    CHECK(ons == 2 && offs == 2);
-    seq_set_clock_ports(SEQ_PORTS_ALL);
+    for (unsigned t = 0; t < 4; ++t) seq_set_channel(t, t);
+    seq_set_transposed(1, 0); CHECK(seq_track(1)->flags & SEQ_FLAG_NO_TRANSPOSE);
+    for (unsigned t = 0; t < 4; ++t) add(t, 0, 125, 6);
+    add(3, 0, 2, 6);
+    seq_transpose(7); seq_start(); run(1);
+    CHECK(on_ticks(0, 120, NULL, 0) == 1);          /* 132 folds to 120 */
+    CHECK(on_ticks(1, 125, NULL, 0) == 1 && on_ticks(2, 125, NULL, 0) == 1);    /* off, drum */
+    CHECK(on_ticks(3, 9, NULL, 0) == 1);
+    seq_transpose(-36); run_to(16 * 24);
+    CHECK(on_ticks(0, 89, NULL, 0) == 1 && on_ticks(3, 2, NULL, 0) == 1);    /* 2 - 36 folds back to 2 */
+    stop_clean();
 }
 
-/* Long randomised run over 16 tracks with mutes, swing, rates and edits. */
-static void test_random_tracks(void)
+static void test_mute(void)
 {
-    for (unsigned round = 0; round < 12; ++round) {
+    static const unsigned grid[] = {1, 24, 96, 384};
+    for (unsigned q = 0; q < 4; ++q) {
         reset();
-        rng = 5000U + round;
-        for (unsigned t = 0; t < SEQ_TRACKS; ++t) {
-            seq_set_channel(t, rnd(16));
-            seq_set_length(t, 1 + rnd(128));
-            (void)seq_set_rate(t, (unsigned[]){96, 64, 48, 32, 24, 16, 12, 8}[rnd(8)]);
-            for (unsigned s = 0; s < SEQ_STEPS; ++s)
-                if (!rnd(3)) {
-                    uint8_t notes[4]; unsigned n = 1 + rnd(4);
-                    for (unsigned i = 0; i < n; ++i) notes[i] = (uint8_t)(30 + rnd(40));
-                    CHECK(seq_step_set(t, s, notes, n, 1 + rnd(127), 1 + rnd(96)) == 0);
-                }
+        seq_set_mute_quantise(q); CHECK(seq_mute_quantise() == q);
+        for (unsigned s = 0; s < 16; ++s) add(0, s, 60, 96);
+        seq_start(); run(30);
+        seq_mute(0, 1);
+        CHECK(seq_mute_pending(0) == (q != 0) && seq_muted(0) == (q == 0));
+        run_to((30 + grid[q] - 1) / grid[q] * grid[q] + 2);
+        CHECK(seq_muted(0) && !seq_mute_pending(0) && !held_total());
+        uint32_t t = seq_ticks(); clear_log(); run(48); CHECK(!ons_of(-1) || !held_total());
+        seq_mute(0, 0); clear_log(); run_to(t + 48 + 400);
+        uint32_t first[1]; CHECK(on_ticks(-1, -1, first, 1) && first[0] % 24 == 0 && !seq_muted(0));
+        stop_clean();
+    }
+    reset(); seq_set_mute_quantise(SEQ_MUTE_BAR); seq_start(); run(5);
+    seq_mute(2, 1); seq_mute(3, 1); seq_mute(3, 0); CHECK(seq_mute_pending(2) && !seq_mute_pending(3));
+    seq_stop(); CHECK(seq_muted(2) && !seq_muted(3) && !seq_mute_pending(2));
+    seq_set_mute_quantise(77); CHECK(seq_mute_quantise() == SEQ_MUTE_INSTANT);
+    /* Lane mutes. */
+    reset();
+    add(2, 0, 36, 96); add(2, 0, 38, 96); add(2, 4, 36, 6); add(2, 4, 38, 6);
+    seq_start(); run(3); seq_lane_mute(2, 2, 1);
+    CHECK(seq_lane_muted(2, 2) && !seq_lane_muted(2, 0) && seq_track_sounding(2) == 1);
+    run(100); CHECK(ons_of(36) == 2 && ons_of(38) == 1);
+    seq_set_drum(2, 0); clear_log(); run_to(16 * 24); CHECK(ons_of(38) == 1);
+    add(2, 0, 38, 96); run_to(16 * 24 + 3); seq_set_drum(2, 1); CHECK(seq_track_sounding(2) == 1);
+    stop_clean();
+}
+
+static unsigned controls_are(const struct ctl *want, unsigned n)
+{
+    if (ncontrols != n) return 0;
+    for (unsigned i = 0; i < n; ++i)
+        if (ctls[i].tick != want[i].tick || ctls[i].slot != want[i].slot || ctls[i].value != want[i].value) return 0;
+    return 1;
+}
+static void test_locks(void)
+{
+    reset();
+    seq_set_length(0, 0, 4);
+    add(0, 1, 60, 6);
+    (void)seq_lock_set(0, 0, 1, 3, 90, 0, 1);
+    (void)seq_lock_set(0, 0, 2, 3, 91, 0, 1);
+    (void)seq_lock_set(0, 0, 1, 36, 10, 5, 0);
+    seq_start(); run(96);
+    const struct ctl a[] = {{24, 0, 3, 90}, {29, 0, 36, 10}, {48, 0, 3, 91}, {72, 0, 3, -1}};
+    CHECK(controls_are(a, 4));
+    seq_stop(); CHECK(ncontrols == 4);
+    /* Before the notes of the same tick. */
+    reset();
+    add(0, 0, 60, 6); (void)seq_lock_set(1, 0, 0, 0, 1, 0, 1);
+    seq_start(); clear_log(); unsigned before = 0; run(1);
+    CHECK(ncontrols == 1); (void)before;
+    seq_stop();                                     /* pending revert is sent */
+    CHECK(ncontrols == 2 && ctls[1].value == -1);
+    /* A REVERT lock swings with its step, a recorded one does not. */
+    reset(); seq_set_swing(5);
+    (void)seq_lock_set(0, 0, 1, 1, 5, 0, 1); (void)seq_lock_set(0, 0, 1, 2, 6, 0, 0);
+    seq_start(); run(60);
+    const struct ctl b[] = {{24, 0, 2, 6}, {36, 0, 1, 5}, {48, 0, 1, -1}};
+    CHECK(controls_are(b, 3));
+    stop_clean();
+    /* A HOLD lock takes over from a pending revert. */
+    reset();
+    (void)seq_lock_set(0, 0, 0, 1, 5, 0, 1); (void)seq_lock_set(0, 0, 1, 1, 6, 0, 0);
+    seq_start(); run(96); CHECK(ncontrols == 2); seq_stop(); CHECK(ncontrols == 2);
+    /* Locks also run without a control callback. */
+    static const struct seq_out quiet = {midi, NULL};
+    reset(); (void)seq_lock_set(0, 0, 0, 1, 5, 0, 1); seq_set_out(&quiet); seq_start(); run(60); seq_stop();
+    seq_set_out(&out);
+}
+
+static unsigned passes_with(unsigned cond, unsigned passes, int fill_on)
+{
+    reset();
+    seq_set_length(0, 0, 1);
+    change(0, add(0, 0, 60, 2), -1000, -1000, (int)cond);
+    seq_fill(fill_on); seq_start();
+    unsigned mask = 0;
+    for (unsigned p = 0; p < passes; ++p) { unsigned n = ons; run(24); mask |= (unsigned)(ons != n) << p; }
+    stop_clean(); seq_fill(0);
+    return mask;
+}
+static void test_conditions(void)
+{
+    CHECK(passes_with(SEQ_COND_ALWAYS, 8, 0) == 0xff && passes_with(0, 32, 0) == 0);
+    CHECK(passes_with(SEQ_COND_FILL, 8, 0) == 0 && passes_with(SEQ_COND_FILL, 8, 1) == 0xff);
+    CHECK(passes_with(SEQ_COND_NOT_FILL, 8, 0) == 0xff && passes_with(SEQ_COND_NOT_FILL, 8, 1) == 0);
+    CHECK(passes_with(SEQ_COND_FIRST, 8, 0) == 1 && passes_with(SEQ_COND_NOT_FIRST, 8, 0) == 0xfe);
+    static const unsigned of[] = {2, 2, 3, 3, 3, 4, 4, 4, 4, 8, 8}, nth[] = {1, 2, 1, 2, 3, 1, 2, 3, 4, 1, 8};
+    for (unsigned c = 0; c < 11; ++c) {
+        unsigned want = 0;
+        for (unsigned p = 0; p < 24; ++p) want |= (unsigned)(p % of[c] == nth[c] - 1) << p;
+        CHECK(passes_with(SEQ_COND_1_2 + c, 24, 0) == want);
+    }
+    /* Chance: the rate is right and the seed decides. */
+    for (unsigned chance = 10; chance < 100; chance += 40) {
+        reset(); seq_set_length(0, 0, 1); change(0, add(0, 0, 60, 2), -1000, -1000, (int)chance);
+        seq_start(); run(24 * 2000);
+        unsigned heard = ons / 2; CHECK(heard > 20 * chance - 120 && heard < 20 * chance + 120);
+        stop_clean();
+    }
+    uint32_t a[64], b[64]; unsigned na = 0, nb;
+    for (unsigned round = 0; round < 2; ++round) {
+        reset(); seq_seed(42); seq_set_length(0, 0, 1); change(0, add(0, 0, 60, 2), -1000, -1000, 50);
+        seq_start(); run(24 * 64);
+        if (!round) na = on_ticks(-1, 60, a, 64);
+        else { nb = on_ticks(-1, 60, b, 64); CHECK(na == nb && !memcmp(a, b, na * sizeof *a)); }
+        stop_clean();
+    }
+    /* PRE follows the last conditional note of the track. */
+    reset(); seq_set_length(0, 0, 4);
+    change(0, add(0, 0, 60, 2), -1000, -1000, SEQ_COND_1_2);
+    change(0, add(0, 1, 61, 2), -1000, -1000, SEQ_COND_PRE);
+    add(0, 2, 63, 2);
+    change(0, add(0, 3, 62, 2), -1000, -1000, SEQ_COND_NOT_PRE);
+    seq_start(); run(96 * 4);
+    EXPECT_ONS(60, 0, 192); EXPECT_ONS(61, 24, 216); EXPECT_ONS(62, 168, 360);
+    stop_clean();
+    /* A muted track keeps judging its conditions. */
+    reset(); seq_set_length(0, 0, 2);
+    change(0, add(0, 0, 60, 2), -1000, -1000, SEQ_COND_1_2);
+    change(0, add(0, 1, 61, 2), -1000, -1000, SEQ_COND_PRE);
+    seq_start(); seq_mute(0, 1); run(10); seq_mute(0, 0); run(30);
+    EXPECT_ONS(61, 24);
+    stop_clean();
+    /* The early step 0 of the next pass counts as that pass. */
+    reset(); seq_set_length(0, 0, 2);
+    change(0, add(0, 0, 60, 2), -2, -1000, SEQ_COND_2_2);
+    seq_start(); run(48 * 6); EXPECT_ONS(60, 46, 142, 238);
+    stop_clean();
+}
+
+static void test_record(void)
+{
+    reset();
+    CHECK(seq_record_on(0, 60, 100) == SEQ_NIL);        /* stopped */
+    seq_start();
+    CHECK(seq_record_on(16, 60, 100) == SEQ_NIL && seq_record_on(0, 128, 100) == SEQ_NIL);
+    run(20);                                            /* quantised ahead to step 1 */
+    unsigned id = seq_record_on(0, 60, 90);
+    CHECK(id != SEQ_NIL && (seq_event(id)->step & 127) == 1 && (seq_event(id)->step & 128) && seq_event_nudge(id) == 0);
+    run(30); seq_record_off(0, 60);
+    CHECK(seq_gate_ticks(seq_event(id)->gate) == 30 && !(seq_event(id)->step & 128));
+    CHECK(!ons_of(60));                                 /* not heard twice */
+    run_to(384 + 30); EXPECT_ONS(60, 408);
+    /* Behind the playhead: no FRESH, heard next pass. Minimum length. */
+    run_to(384 + 2 * 24 + 5);
+    id = seq_record_on(0, 62, 90);
+    CHECK((seq_event(id)->step & 127) == 2 && !(seq_event(id)->step & 128));
+    seq_record_off(0, 62); CHECK(seq_gate_ticks(seq_event(id)->gate) == 12);
+    /* Same note twice in one step replaces. */
+    CHECK(seq_record_on(0, 62, 40) == id && seq_step_notes(0, 0, 2) == 1 && seq_event(id)->velocity == 40);
+    seq_record_off(0, 62);
+    stop_clean();
+    /* Around the end of the pattern. */
+    reset(); seq_start(); run(382);
+    id = seq_record_on(0, 60, 90);
+    CHECK((seq_event(id)->step & 127) == 0 && (seq_event(id)->step & 128) && seq_event_nudge(id) == 0);
+    run(40); seq_record_off(0, 60);
+    CHECK(seq_gate_ticks(seq_event(id)->gate) == 40);
+    run_to(384 * 2 + 1); EXPECT_ONS(60, 768);
+    stop_clean();
+    /* As played, partial strength, swung grid, coarse grid. */
+    reset(); seq_set_record_grid(0, 100); seq_start(); run(31);
+    id = seq_record_on(0, 60, 90); CHECK((seq_event(id)->step & 127) == 1 && seq_event_nudge(id) == 7);
+    stop_clean();
+    reset(); seq_set_record_grid(24, 50); seq_start(); run(34);
+    id = seq_record_on(0, 60, 90); CHECK((seq_event(id)->step & 127) == 1 && seq_event_nudge(id) == 5);
+    stop_clean();
+    reset(); seq_set_swing(5); seq_set_record_grid(24, 100); seq_start(); run(33);
+    id = seq_record_on(0, 60, 90); CHECK((seq_event(id)->step & 127) == 1 && seq_event_nudge(id) == 0);
+    run(100); run_to(384 + 40); EXPECT_ONS(60, 420);
+    stop_clean();
+    reset(); seq_set_record_grid(48, 100); seq_start(); run(61);
+    id = seq_record_on(0, 60, 90); CHECK((seq_event(id)->step & 127) == 2 && seq_event_nudge(id) == 0);
+    stop_clean();
+    seq_set_record_grid(10, 500); CHECK(seq_record_grid() == 0 && seq_record_strength() == 100);
+    /* Every time of every rate lands on the nearest representable tick. */
+    for (unsigned r = 0; r < 8; ++r)
+        for (unsigned at = 0; at < 3 * rates[r]; ++at) {
+            reset(); seq_set_record_grid(0, 0); CHECK(!seq_set_rate(0, 0, rates[r])); seq_set_length(0, 0, 3);
+            seq_start(); run(at);
+            id = seq_record_on(0, 60, 90);
+            int time = (int)((seq_event(id)->step & 127) * rates[r]) + seq_event_nudge(id), span = 3 * (int)rates[r];
+            int d = (time - (int)at + span) % span; if (d > span / 2) d = span - d;
+            CHECK(rates[r] <= 48 ? d == 0 : d <= (int)(rates[r] - 47));
+            seq_stop();
         }
-        seq_set_mute_quantise(rnd(SEQ_MUTE_MODES));
-        seq_start(emit);
-        for (unsigned k = 0; k < 30000; ++k) {
-            seq_tick(emit); ++now;
-            unsigned t = rnd(SEQ_TRACKS);
-            switch (rnd(120)) {
-            case 0: seq_set_length(t, 1 + rnd(128)); break;
-            case 1: seq_set_channel(t, rnd(16)); break;
-            case 2: seq_step_clear(t, rnd(SEQ_STEPS)); break;
-            case 3: { uint8_t n = (uint8_t)rnd(128); (void)seq_step_set(t, rnd(SEQ_STEPS), &n, 1, 100, 1 + rnd(96)); break; }
-            case 4: (void)seq_step_add_note(t, rnd(SEQ_STEPS), rnd(128)); break;
-            case 5: seq_step_gate(t, rnd(SEQ_STEPS), rnd(200)); break;
-            case 6: seq_set_ports(t, rnd(4)); break;
-            case 7: case 8: case 9: seq_mute(emit, t, (int)rnd(2)); break;
-            case 10: seq_set_swing(rnd(SEQ_SWINGS)); break;
-            case 11: (void)seq_set_rate(t, (unsigned[]){96, 64, 48, 32, 24, 16, 12, 8}[rnd(8)]); break;
-            case 12: seq_set_mute_quantise(rnd(SEQ_MUTE_MODES)); break;
-            case 13: if (!rnd(20)) { seq_stop(emit); CHECK(held_total() == 0 && seq_sounding() == 0); seq_start(emit); } break;
-            case 14: if (!rnd(20)) seq_start(emit); break;
-            default: break;
-            }
-            for (unsigned m = 0; m < SEQ_TRACKS; ++m) if (seq_muted(m)) CHECK(seq_track_sounding(m) == 0);
+    /* Stop closes held notes; a removed note is left alone. */
+    reset(); seq_start(); run(1);
+    id = seq_record_on(0, 60, 90); run(50); seq_stop();
+    CHECK(seq_gate_ticks(seq_event(id)->gate) == 50);
+    reset(); seq_start(); run(1);
+    (void)seq_record_on(0, 60, 90); seq_pattern_clear(0, 0); seq_record_off(0, 60); stop_clean();
+    audit();
+}
+
+static void test_record_control(void)
+{
+    reset();
+    seq_record_control(0, 1, 5); CHECK(!seq_pattern(0, 0)->count);
+    seq_start(); run(2);
+    seq_record_control(0, 1, 10); seq_record_control(0, 1, 10);
+    CHECK(seq_pattern(0, 0)->count == 1);
+    run(2); seq_record_control(0, 1, 11);
+    CHECK(seq_pattern(0, 0)->count == 1 && seq_lock_get(0, 0, 0, 1) == 11);
+    CHECK(!ncontrols);                                  /* what was just played is not sent back */
+    run(8); seq_record_control(0, 1, 12);
+    CHECK(seq_pattern(0, 0)->count == 2);
+    tick1(); seq_record_control_end(0, 1);
+    run_to(384 + 20); CHECK(ncontrols == 2 && ctls[0].value == 11 && ctls[1].value == 12);
+    /* A second movement replaces what the playhead passes. */
+    run_to(2 * 384 - 1);
+    clear_log();
+    for (unsigned i = 0; i < 48; ++i) { if (i % 12 == 0) seq_record_control(0, 1, 40 + i); tick1(); }
+    CHECK(seq_lock_get(0, 0, 0, 1) == 40 && seq_pattern(0, 0)->count == 4 && !ncontrols);
+    /* It ends by itself after a beat. */
+    run(200);
+    clear_log(); run_to(3 * 384 + 47); CHECK(ncontrols == 4);
+    /* A movement over old locks removes them, also reverting ones. */
+    seq_stop(); seq_pattern_clear(0, 0);
+    (void)seq_lock_set(0, 0, 1, 1, 100, 3, 1); (void)seq_lock_set(0, 0, 2, 2, 100, 0, 0);
+    clear_log(); seq_start(); seq_record_control(0, 1, 7); run(70);
+    CHECK(seq_lock_get(0, 0, 1, 1) == -1 && seq_lock_get(0, 0, 2, 2) == 100 && ncontrols == 1);
+    for (unsigned s = 0; s < 40; ++s) seq_record_control(0, s, s);  /* more than tracked at once */
+    run(400);
+    stop_clean(); audit();
+}
+
+static void test_erase(void)
+{
+    reset();
+    for (unsigned s = 0; s < 16; ++s) { add(0, s, 60, 2); add(0, s, 61, 2); (void)seq_lock_set(0, 0, s, 0, s, 0, 0); }
+    change(0, seq_find(0, 0, 8, 60), -4, -1000, -1000);
+    seq_start(); run(5 * 24);
+    seq_erase(0, 60, 1); run(5 * 24); seq_erase(0, 60, 0);
+    for (unsigned s = 0; s < 16; ++s) {
+        CHECK((seq_find(0, 0, s, 60) == SEQ_NIL) == (s >= 5 && s < 10));
+        CHECK(seq_find(0, 0, s, 61) != SEQ_NIL);
+    }
+    CHECK(ons_of(60) == 5 && ons_of(61) == 10);          /* erased ones did not sound */
+    audit();
+    seq_erase(0, -1, 1); run(384);
+    CHECK(seq_pattern(0, 0)->count == 16 && ncontrols > 20);
+    seq_erase(0, -1, 0);
+    add(0, 0, 70, 2); run(400); CHECK(seq_find(0, 0, 0, 70) != SEQ_NIL);
+    stop_clean(); audit();
+}
+
+/* Sequence s of track t plays note 20 + s on step 0 (channel t). */
+static void make_sequences(unsigned tracks, const unsigned *length, unsigned n)
+{
+    for (unsigned t = 0; t < tracks; ++t) {
+        seq_set_channel(t, t);
+        for (unsigned s = 0; s < n; ++s) {
+            seq_set_length(t, s, length[s]);
+            CHECK(seq_note_add(t, s, 0, 20 + s, 100, 2) != SEQ_NIL);
         }
-        seq_stop(emit);
-        CHECK(held_total() == 0 && seq_sounding() == 0);
-        CHECK(double_on == 0 && orphan_off == 0);
-        CHECK(ons == offs && ons > 2000);
+    }
+}
+static void test_change(void)
+{
+    static const unsigned length[] = {16, 8, 24, 16};
+    /* Select while stopped. */
+    reset(); make_sequences(2, length, 4);
+    seq_select(1, 2); CHECK(seq_current(0) == 2 && seq_current(1) == 2 && seq_queued(0) == -1);
+    seq_select(0, 16); CHECK(seq_current(0) == 2);
+    /* END, BAR, NOW. */
+    for (unsigned mode = 0; mode < SEQ_CHANGE_MODES; ++mode) {
+        reset(); make_sequences(2, length, 4); seq_set_change(mode);
+        seq_select(0, 2);                               /* 24 steps: 576 ticks */
+        seq_start(); run(30);
+        seq_select(0, 1); CHECK(seq_queued(0) == 1 && seq_queued(1) == 1 && seq_current(0) == 2);
+        unsigned at = mode == SEQ_CHANGE_NOW ? 48 : mode == SEQ_CHANGE_BAR ? 384 : 576;
+        run_to(at - 1); CHECK(seq_current(0) == 2 && !ons_of(21));
+        run(1); CHECK(seq_current(0) == 1 && seq_queued(0) == -1);
+        if (mode == SEQ_CHANGE_NOW) {
+            CHECK(seq_position(0) == 2 && !ons_of(21));     /* same place in the bar */
+            run_to(192); EXPECT_ONS(21, 192, 192);
+        } else {
+            CHECK(seq_position(0) == 0 && seq_loops(0) == 0);
+            EXPECT_ONS(21, at, at);                         /* step 0 on that very tick, two tracks */
+        }
+        stop_clean();
+    }
+    /* Asking for the current one cancels. */
+    reset(); make_sequences(1, length, 4); seq_start(); run(3);
+    seq_select(0, 1); seq_select(0, 0); CHECK(seq_queued(0) == -1); run(800); CHECK(!ons_of(21)); stop_clean();
+    /* A queued change applies at stop. */
+    reset(); seq_start(); seq_select(0, 3); seq_stop(); CHECK(seq_current(0) == 3 && seq_queued(0) == -1);
+    /* FREE: each track on its own, END is its own pattern end. */
+    reset(); make_sequences(2, length, 4); seq_set_free(1); CHECK(seq_free());
+    seq_select(1, 1); seq_start(); run(2);
+    seq_select(0, 3); seq_select(1, 2);
+    CHECK(seq_queued(0) == 3 && seq_queued(1) == 2);
+    run_to(192); CHECK(seq_current(1) == 2 && seq_current(0) == 0);
+    run_to(384); CHECK(seq_current(0) == 3);
+    EXPECT_ONS(22, 192); EXPECT_ONS(23, 384);
+    seq_set_free(0); CHECK(seq_current(1) == 3); run_to(770); stop_clean();
+    /* The old pattern's notes finish their gate. */
+    reset(); (void)seq_note_add(0, 0, 14, 60, 100, 96); seq_start(); seq_select(0, 1); run_to(500);
+    uint32_t o[2]; CHECK(off_ticks(60, o, 2) == 1 && o[0] == 336 + 96); stop_clean();
+    /* Its early step 0 is not played when the change takes over. */
+    reset(); change(0, add(0, 0, 60, 2), -3, -1000, -1000);
+    seq_start(); seq_select(0, 1); run_to(900); EXPECT_ONS(60, 0); stop_clean();
+    reset(); change(0, add(0, 0, 60, 2), -3, -1000, -1000);
+    seq_start(); run_to(400); seq_select(0, 1); run_to(900); EXPECT_ONS(60, 0, 381); stop_clean();
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        reset(); seq_set_change(mode); unsigned step = mode ? 0 : 2;
+        change(0, add(0, step, 60, 2), -3, -1000, -1000);
+        seq_start(); run(5); seq_select(0, 1); run_to(900);
+        CHECK(ons_of(60) == (mode ? 1u : 0u)); stop_clean();    /* BAR: only the first pass */
+    }
+    /* LINKED END is the longest pattern that has content; none = one bar. */
+    reset(); seq_set_length(3, 0, 64); seq_set_length(0, 0, 4); add(0, 0, 60, 2); add(1, 0, 61, 2); seq_set_length(1, 0, 12);
+    seq_start(); seq_select(0, 1); run_to(287); CHECK(seq_current(0) == 0); run(1); CHECK(seq_current(0) == 1);
+    stop_clean();
+    reset(); seq_set_length(0, 0, 3); seq_start(); run(1); seq_select(0, 1);
+    run_to(383); CHECK(seq_current(0) == 0); run(1); CHECK(seq_current(0) == 1); stop_clean();
+    /* Chains, both directions; LINKED and FREE. */
+    for (unsigned free = 0; free < 2; ++free) {
+        static const unsigned four[] = {4, 4, 4, 4};
+        reset(); make_sequences(2, four, 4); seq_set_free((int)free);
+        unsigned first = 9, last = 9;
+        CHECK(!seq_chained(0, &first, &last));
+        seq_chain(0, 1, 3); CHECK(seq_chained(0, &first, &last) && first == 1 && last == 3 && seq_current(0) == 1);
+        CHECK(seq_current(1) == (free ? 0u : 1u));
+        seq_start(); run(96 * 7);
+        uint32_t t[16];
+        CHECK(on_ticks(0, 21, t, 16) == 3 && t[1] == 288 && on_ticks(0, 22, t, 16) == 2 && t[0] == 96);
+        CHECK(on_ticks(0, 23, t, 16) == 2 && t[0] == 192);
+        stop_clean();
+        reset(); make_sequences(2, four, 4); seq_set_free((int)free);
+        seq_start(); run(5); seq_chain(0, 3, 2); run_to(96 * 4 - 1);
+        CHECK(on_ticks(0, 23, t, 16) == 2 && t[0] == 96 && t[1] == 288);
+        CHECK(on_ticks(0, 22, t, 16) == 1 && t[0] == 192);
+        seq_select(0, 0); CHECK(!seq_chained(0, NULL, NULL));
+        stop_clean();
+    }
+    reset(); add(0, 0, 60, 2); seq_chain(0, 0, 0); seq_start(); run(800); CHECK(ons_of(60) == 3); stop_clean();
+}
+
+static void test_song(void)
+{
+    static const unsigned four[] = {4, 4, 4, 4};
+    reset(); make_sequences(2, four, 4);
+    CHECK(seq_song_length() == 0 && seq_song_entry(0) == NULL);
+    CHECK(!seq_song_insert(0, 1, 2) && !seq_song_insert(9, 3, 500) && !seq_song_insert(1, 2, 0));
+    CHECK(seq_song_length() == 3 && seq_song_entry(1)->scene == 2 && seq_song_entry(1)->repeats == 1);
+    CHECK(seq_song_entry(2)->repeats == 99);
+    seq_song_change(2, 3, 1); seq_song_mode(1); CHECK(seq_song_on());
+    seq_start(); run_to(96 * 4 - 1);
+    CHECK(seq_running() && seq_song_position() == 2);
+    run(1);
+    CHECK(!seq_running() && !held_total() && seq_song_position() == 0);
+    uint32_t t[16];
+    CHECK(on_ticks(0, 21, t, 16) == 2 && t[0] == 0 && t[1] == 96);
+    CHECK(on_ticks(0, 22, t, 16) == 1 && t[0] == 192 && on_ticks(0, 23, t, 16) == 1 && t[0] == 288);
+    clean();
+    /* Looped, with seek while stopped and while playing. */
+    clear_log(); seq_song_loop(1); CHECK(seq_song_looped());
+    seq_song_seek(2); CHECK(seq_song_position() == 2);
+    seq_start(); run_to(96 + 10);
+    CHECK(on_ticks(0, 23, t, 16) == 1 && on_ticks(0, 21, t, 16) == 1 && t[0] == 96);
+    seq_song_seek(1); CHECK(seq_song_position() == 0);
+    run_to(192); CHECK(seq_song_position() == 1 && on_ticks(0, 22, t, 16) == 1 && t[0] == 192);
+    seq_stop(); CHECK(seq_song_position() == 1);
+    /* Remove and insert keep pointing at the same entry. */
+    seq_song_seek(2); CHECK(!seq_song_insert(0, 0, 1) && seq_song_position() == 3);
+    seq_song_remove(0); CHECK(seq_song_position() == 2);
+    seq_song_remove(2); CHECK(seq_song_position() == 0);
+    /* Selecting by hand leaves the song. */
+    seq_start(); run(3); seq_select(0, 0); CHECK(!seq_song_on()); run(200); stop_clean();
+    /* Song mode switched on while playing enters at the next pass. */
+    seq_start(); clear_log(); run(3); seq_song_mode(1); run_to(96);
+    CHECK(seq_current(0) == 1); stop_clean();
+    while (seq_song_length()) seq_song_remove(0);
+    for (unsigned i = 0; i < SEQ_SONG; ++i) CHECK(!seq_song_insert(i, i, 1));
+    CHECK(seq_song_insert(0, 0, 1) == -1 && seq_song_entry(63)->scene == 15);
+    /* An empty song plays normally. */
+    reset(); add(0, 0, 60, 2); seq_song_mode(1); seq_start(); run(400); CHECK(seq_running() && ons_of(60) == 2); stop_clean();
+    /* FREE: scenes. */
+    reset(); make_sequences(2, four, 4); seq_set_free(1);
+    seq_select(0, 1); seq_select(1, 2); seq_scene_store(5);
+    CHECK(seq_scene_get(5, 0) == 1 && seq_scene_get(5, 1) == 2);
+    seq_scene_set(6, 0, 3); CHECK(seq_scene_get(6, 0) == 3 && seq_scene_get(6, 1) == 6);
+    seq_scene_set(6, 1, 0);
+    CHECK(!seq_song_insert(0, 5, 1) && !seq_song_insert(1, 6, 1)); seq_song_mode(1);
+    seq_start(); run_to(150);
+    CHECK(on_ticks(0, 21, t, 16) == 1 && on_ticks(1, 22, t, 16) == 1 && on_ticks(0, 23, t, 16) == 1 && on_ticks(1, 20, t, 16) == 1);
+    run_to(500); stop_clean();
+}
+
+static void test_beat_repeat(void)
+{
+    reset();
+    for (unsigned s = 0; s < 16; ++s) add(0, s, 40 + s, 2);
+    seq_beat_repeat(2); CHECK(!seq_beat_repeating());
+    seq_start(); run(5 * 24);
+    seq_beat_repeat(2); CHECK(seq_beat_repeating() == 2);
+    clear_log(); run(6 * 24);
+    unsigned k = 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (is_on(&msgs[i])) { CHECK(msgs[i].b[1] == 43 + k % 2 && msgs[i].tick == (5 + k) * 24); ++k; }
+    CHECK(k == 6 && seq_position(0) == 11);             /* the real position ran on */
+    seq_beat_repeat(0); clear_log(); run(24);
+    EXPECT_ONS(51, 264);
+    /* Switched on inside a step, the rhythm stays on the grid; also before the first loop is full. */
+    run(7); seq_beat_repeat(1); clear_log(); run_to(384);
+    for (unsigned i = 0; i < count; ++i) if (is_on(&msgs[i])) CHECK(msgs[i].tick % 24 == 0 && msgs[i].b[1] == 52);
+    stop_clean();
+    reset(); for (unsigned s = 0; s < 16; ++s) add(0, s, 40 + s, 2);
+    change(0, seq_find(0, 0, 4, 44), -3, -1000, -1000);
+    change(0, seq_find(0, 0, 8, 48), -3, -1000, -1000);
+    seq_start(); run(8 * 24); seq_beat_repeat(4); clear_log(); run(3 * 96);
+    CHECK(ons_of(48) == 0 && ons_of(44) == 3);          /* nothing from outside the loop, once a pass */
+    seq_beat_repeat(16); seq_beat_repeat(99); CHECK(seq_beat_repeating() == 16); run(50);
+    add(0, 0, 90, 2); run(500);
+    stop_clean(); CHECK(!seq_beat_repeating());
+}
+
+static void fill_pool(unsigned first_sequence, unsigned n)
+{
+    for (unsigned i = 0; i < n; ++i)
+        CHECK(seq_note_add(i / 1536 % 16, first_sequence + i / (1536 * 16), i / 16 % 96, i % 16, 100, 6) != SEQ_NIL);
+}
+static void test_copy_undo(void)
+{
+    reset();
+    add(0, 0, 60, 6); add(0, 3, 61, 6); add(0, 20, 62, 6); (void)seq_lock_set(0, 0, 3, 1, 5, 2, 1);
+    (void)seq_note_add(1, 1, 0, 70, 100, 6);
+    CHECK(!seq_set_rate(0, 0, 48)); seq_set_length(0, 0, 8);
+    CHECK(seq_pattern_copy(0, 0, 1, 1) == 0 && seq_pattern(1, 1)->count == 4 && seq_pattern(1, 1)->rate == 48);
+    CHECK(seq_find(1, 1, 3, 61) != SEQ_NIL && seq_find(1, 1, 0, 70) == SEQ_NIL && seq_lock_get(1, 1, 3, 1) == 5);
+    CHECK(seq_pattern_copy(0, 0, 0, 0) == 0 && seq_pattern_copy(0, 0, 16, 0) == -1);
+    CHECK(seq_sequence_copy(0, 2) == 0 && seq_pattern(0, 2)->count == 4 && seq_sequence_copy(0, 0) == 0);
+    /* Double: the content repeats; what was hidden in the new range goes. */
+    add(0, 9, 65, 6);
+    CHECK(seq_pattern_double(0, 0) == 0 && seq_pattern(0, 0)->length == 16);
+    CHECK(seq_find(0, 0, 8, 60) != SEQ_NIL && seq_find(0, 0, 11, 61) != SEQ_NIL && seq_lock_get(0, 0, 11, 1) == 5);
+    CHECK(seq_find(0, 0, 9, 65) == SEQ_NIL && seq_find(0, 0, 20, 62) != SEQ_NIL && seq_pattern(0, 0)->count == 7);
+    seq_set_length(0, 0, 65); CHECK(seq_pattern_double(0, 0) == -1);
+    audit();
+    seq_sequence_clear(2); CHECK(!seq_pattern(0, 2)->count && seq_pattern(0, 2)->length == 8);
+    /* Undo and redo. */
+    reset();
+    add(0, 0, 60, 6);
+    CHECK(!seq_can_undo() && seq_undo() == -1);
+    CHECK(seq_undo_mark(0, 0) == 0 && seq_can_undo() && seq_undo_events() == 1);
+    add(0, 1, 61, 6); seq_set_length(0, 0, 7); audit();
+    CHECK(seq_undo() == 0 && seq_pattern(0, 0)->count == 1 && seq_pattern(0, 0)->length == 16);
+    CHECK(seq_undo() == 0 && seq_pattern(0, 0)->count == 2 && seq_pattern(0, 0)->length == 7);
+    audit();
+    CHECK(seq_undo_mark(SEQ_TRACKS, 0) == 0 && seq_undo_events() == 2);
+    seq_sequence_clear(0); add(5, 0, 1, 1);
+    CHECK(seq_undo() == 0 && seq_pattern(0, 0)->count == 2 && !seq_pattern(5, 0)->count);
+    CHECK(seq_undo_mark(17, 0) == -1 && !seq_can_undo());
+    /* Pool shortage. */
+    reset();
+    fill_pool(0, SEQ_EVENTS - 10);
+    CHECK(seq_undo_mark(0, 0) == -1 && !seq_can_undo() && seq_free_events() == 10);
+    CHECK(seq_sequence_copy(0, 1) == -1 && !seq_pattern(0, 1)->count);
+    for (unsigned i = 0; i < 8; ++i) add(0, 100, i, 6);
+    CHECK(seq_note_add(15, 15, 0, 1, 1, 1) != SEQ_NIL);
+    CHECK(seq_undo_mark(15, 15) == 0 && seq_free_events() == 0 && seq_undo_events() == 1);
+    CHECK(seq_note_add(15, 15, 0, 2, 1, 1) != SEQ_NIL && !seq_can_undo());      /* undo gave way */
+    audit();
+    CHECK(seq_note_add(15, 15, 0, 3, 1, 1) == SEQ_NIL && seq_lock_set(15, 15, 0, 1, 1, 0, 0) == SEQ_NIL);
+    CHECK(seq_pattern_copy(0, 0, 15, 15) == -1 && seq_pattern(15, 15)->count == 2);
+    CHECK(seq_pattern_double(15, 15) == -1 && seq_pattern(15, 15)->length == 16);
+    CHECK(seq_pattern_copy(1, 0, 0, 0) == 0);       /* over a target of the same size */
+    seq_start(); CHECK(seq_record_on(0, 99, 1) == SEQ_NIL); seq_record_control(0, 1, 1); run(10); seq_stop();
+    audit();
+    /* Undo while playing. */
+    reset(); add(0, 0, 60, 96); seq_start(); run(5);
+    CHECK(!seq_undo_mark(SEQ_TRACKS, 0)); seq_pattern_clear(0, 0); add(0, 1, 61, 96); run(30);
+    CHECK(!seq_undo()); run_to(400); EXPECT_ONS(60, 0, 384);
+    stop_clean(); audit();
+}
+
+/* ---- Random runs ---- */
+static void random_edit(void)
+{
+    unsigned t = rnd(16), sq = rnd(3), step = rnd(3) ? rnd(16) : rnd(128);
+    switch (rnd(72)) {
+    case 0: case 1: case 2: (void)seq_note_add(t, sq, step, 30 + rnd(30), rnd(128), 1 + rnd(rnd(4) ? 40 : 2004)); break;
+    case 3: case 4: {
+        unsigned id = seq_step_first(t, sq, step);
+        if (id != SEQ_NIL) seq_note_change(t, sq, id, (int)rnd(128), (int)rnd(200), (int)rnd(60) - 30, (int)rnd(6), rnd(2) ? 100 : (int)rnd(119));
+        break; }
+    case 5: (void)seq_lock_set(t, sq, step, rnd(40), rnd(128), rnd(96), (int)rnd(2)); break;
+    case 6: { unsigned id = seq_step_first(t, sq, step); if (id != SEQ_NIL) seq_remove(t, sq, id); break; }
+    case 7: seq_step_clear(t, sq, step); break;
+    case 8: seq_lane_clear(t, sq, 30 + rnd(30)); break;
+    case 9: seq_lock_clear(t, sq, rnd(40)); break;
+    case 10: if (!rnd(8)) seq_pattern_clear(t, sq); break;
+    case 11: (void)seq_pattern_copy(t, sq, rnd(16), rnd(3)); break;
+    case 12: if (!rnd(8)) (void)seq_sequence_copy(sq, rnd(3)); break;
+    case 13: if (!rnd(8)) seq_sequence_clear(sq); break;
+    case 14: (void)seq_pattern_double(t, sq); break;
+    case 15: (void)seq_undo_mark(rnd(4) ? t : 16, sq); break;
+    case 16: (void)seq_undo(); break;
+    case 17: seq_set_length(t, sq, rnd(3) ? 1 + rnd(20) : 1 + rnd(128)); break;
+    case 18: (void)seq_set_rate(t, sq, rates[rnd(8)]); break;
+    case 19: seq_set_channel(t, rnd(6)); break;
+    case 20: seq_set_ports(t, rnd(8)); break;
+    case 21: seq_set_drum(t, (int)rnd(2)); break;
+    case 22: seq_set_transposed(t, (int)rnd(2)); break;
+    case 23: seq_set_pad_base(t, 30 + rnd(10)); break;
+    case 24: seq_lane_mute(t, rnd(16), (int)rnd(2)); break;
+    case 25: case 26: seq_mute(t, (int)rnd(2)); break;
+    case 27: seq_set_mute_quantise(rnd(4)); break;
+    case 28: seq_transpose((int)rnd(73) - 36); break;
+    case 29: seq_fill((int)rnd(2)); break;
+    case 30: if (!rnd(3)) seq_beat_repeat(rnd(3) ? 0 : 1 + rnd(16)); break;
+    case 31: seq_set_swing(rnd(6)); break;
+    case 32: seq_set_clock_ports(rnd(8)); break;
+    case 33: case 34: seq_select(t, sq); break;
+    case 35: seq_chain(t, sq, rnd(3)); break;
+    case 36: seq_set_change(rnd(3)); break;
+    case 37: if (!rnd(4)) seq_set_free((int)rnd(2)); break;
+    case 38: seq_scene_store(rnd(16)); break;
+    case 39: seq_scene_set(rnd(16), t, sq); break;
+    case 40: (void)seq_song_insert(rnd(8), rnd(3), 1 + rnd(3)); break;
+    case 41: seq_song_remove(rnd(8)); break;
+    case 42: if (!rnd(4)) seq_song_mode((int)rnd(2)); break;
+    case 43: seq_song_loop((int)rnd(2)); break;
+    case 44: seq_song_seek(rnd(8)); break;
+    case 45: case 46: seq_set_record_grid((unsigned[]){0, 8, 12, 16, 24, 32, 48}[rnd(7)], rnd(101)); break;
+    case 47: case 48: case 49: case 50: (void)seq_record_on(t, 30 + rnd(30), 1 + rnd(127)); break;
+    case 51: case 52: case 53: seq_record_off(t, 30 + rnd(30)); break;
+    case 54: case 55: case 56: seq_record_control(t, rnd(4), rnd(128)); break;
+    case 57: seq_record_control_end(t, rnd(4)); break;
+    case 58: seq_erase(t, rnd(3) ? (int)(30 + rnd(30)) : -1, !rnd(3)); break;
+    case 59: seq_release_track(t); break;
+    case 60: if (!rnd(30)) { seq_stop(); CHECK(!held_total() && !seq_sounding()); } break;
+    case 61: if (!rnd(10) && !seq_running()) seq_start(); break;
+    case 62: if (!rnd(40)) seq_start(); break;
+    default: break;
+    }
+}
+static void random_project(unsigned edits)
+{
+    for (unsigned i = 0; i < edits; ++i) random_edit();
+}
+static void test_random(void)
+{
+    for (unsigned round = 0; round < 24; ++round) {
+        reset(); rng = 1000 + round; seq_seed(round);
+        for (unsigned i = 0; i < 3000; ++i)
+            (void)seq_note_add(rnd(16), rnd(3), rnd(32), 30 + rnd(30), 1 + rnd(127), 1 + rnd(60));
+        seq_start();
+        for (unsigned k = 0; k < 8000; ++k) {
+            tick1();
+            if (!rnd(3)) random_edit();
+            CHECK(seq_sounding() <= SEQ_VOICES);
+            unsigned m = rnd(16);
+            if (seq_muted(m)) CHECK(!seq_track_sounding(m));
+            if (seq_running()) CHECK(seq_position(m) < seq_pattern(m, seq_current(m))->length);
+            else { CHECK(!held_total()); seq_start(); }
+            if (!(k % 997)) audit();
+            if (count > LOG_MAX / 2) clear_log();
+            if (ncontrols > LOG_MAX / 2) ncontrols = 0;
+        }
+        audit();
+        stop_clean();
+        CHECK(ons > 500);
+        /* The free list is whole: everything can be allocated again. */
+        (void)seq_undo_mark(16, 15);
+        for (unsigned s = 0; s < SEQ_SEQUENCES; ++s) seq_sequence_clear(s);
+        fill_pool(0, SEQ_EVENTS);
+        CHECK(seq_free_events() == 0);
+        audit();
     }
 }
 
-int main(void)
+/* ---- Project stream ---- */
+enum { STREAM_MAX = 1 << 17 };
+static uint8_t stream_a[STREAM_MAX], stream_b[STREAM_MAX], stream_empty[STREAM_MAX];
+static unsigned save_to(uint8_t *data, unsigned chunk)
 {
-    events = calloc(LOG_MAX, sizeof *events);
-    if (!events) return 2;
+    unsigned n = 0, size = seq_save_size();
+    seq_save_begin();
+    for (;;) {
+        unsigned room = chunk ? chunk : 1 + rnd(200);
+        if (n + room > STREAM_MAX) room = STREAM_MAX - n;
+        int got = seq_save_read(data + n, room);
+        CHECK(got >= 0);
+        if (got <= 0) break;
+        n += (unsigned)got;
+    }
+    CHECK(n == size);
+    return n;
+}
+static int load_from(const uint8_t *data, unsigned size, unsigned chunk)
+{
+    seq_load_begin();
+    for (unsigned at = 0; at < size;) {
+        unsigned n = chunk ? chunk : 1 + rnd(100);
+        if (n > size - at) n = size - at;
+        if (seq_load_write(data + at, n)) { CHECK(seq_load_end() == -1); return -1; }
+        at += n;
+    }
+    return seq_load_end();
+}
+static void test_stream(void)
+{
+    reset();
+    unsigned empty = save_to(stream_empty, 7);
+    CHECK(empty == 16 + 16 + 16 * 20 + 256 && !memcmp(stream_empty, "SQPJ\1", 5));
+    CHECK(load_from(stream_empty, empty, 0) == 0);
+    for (unsigned round = 0; round < 60; ++round) {
+        reset(); rng = 7000 + round;
+        random_project(round < 2 ? 0 : 3000);
+        if (round == 1) { fill_pool(0, SEQ_EVENTS); for (unsigned i = 0; i < SEQ_SONG; ++i) (void)seq_song_insert(i, i, 99); }
+        if (round == 2) { (void)seq_undo_mark(16, 0); seq_start(); run(100); (void)seq_record_on(0, 3, 3); }
+        unsigned a = save_to(stream_a, round % 3 ? 0 : 4096);
+        uint32_t r = seq_revision();
+        CHECK(seq_save_size() == a && seq_revision() == r);
+        seq_stop();
+        a = save_to(stream_a, 0);
+        unsigned free = seq_free_events() + seq_undo_events();
+        reset();
+        CHECK(load_from(stream_a, a, round % 2 ? 0 : 1) == 0);
+        CHECK(seq_free_events() == free && !seq_can_undo() && !seq_transposition());
+        audit();
+        unsigned b = save_to(stream_b, 0);
+        CHECK(a == b && !memcmp(stream_a, stream_b, a));
+        seq_start(); run(500); stop_clean();
+    }
+    /* Edits during a save are noticed. */
+    reset(); add(0, 0, 60, 6); seq_save_begin();
+    CHECK(seq_save_read(stream_a, 10) == 10); add(0, 1, 60, 6); CHECK(seq_save_read(stream_a, 10) == -1);
+    /* Loading while playing stops first; truncated and padded streams fail. */
+    reset(); add(0, 0, 60, 96); seq_start(); run(3);
+    unsigned a = save_to(stream_a, 0);
+    seq_load_begin(); CHECK(!seq_running() && !held_total());
+    CHECK(seq_load_write(stream_a, a - 1) == 0 && seq_load_end() == -1);
+    CHECK(seq_load_write(stream_a, 1) == -1 && seq_load_end() == -1);
+    unsigned n = save_to(stream_b, 0); CHECK(n == empty && !memcmp(stream_b, stream_empty, n));
+    stream_a[a] = 0;
+    CHECK(load_from(stream_a, a + 1, 3) == -1);
+    seq_load_begin(); CHECK(seq_load_write(stream_a, a) == 0 && seq_load_write(stream_a, 1) == -1 && seq_load_end() == -1);
+    CHECK(load_from(stream_a, a, 0) == 0 && seq_pattern(0, 0)->count == 1);
+    CHECK(seq_load_end() == -1 && seq_pattern(0, 0)->count == 1);
+}
+/* Corrupted streams: rejected ones leave the empty project, accepted ones are sane. */
+static void test_corrupt(unsigned rounds)
+{
+    static uint8_t base[4][STREAM_MAX]; unsigned size[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        reset(); rng = 99 + i; random_project(i == 3 ? 4000 : 0);
+        for (unsigned k = 0; k < 6 * i; ++k) {
+            (void)seq_note_add(rnd(16), rnd(16), rnd(128), rnd(128), 1 + rnd(127), 1 + rnd(2004));
+            (void)seq_lock_set(rnd(16), rnd(16), rnd(128), rnd(40), rnd(128), rnd(96), (int)rnd(2));
+        }
+        for (unsigned k = 0; k < i; ++k) (void)seq_song_insert(k, k, k + 1);
+        size[i] = save_to(base[i], 0);
+    }
+    unsigned accepted = 0;
+    for (unsigned r = 0; r < rounds; ++r) {
+        unsigned which = rnd(100) ? rnd(3) : 3, n = size[which];
+        memcpy(stream_a, base[which], n);
+        unsigned kind = rnd(10);
+        if (kind == 0) n = rnd(n);
+        else if (kind == 1) for (n += 1 + rnd(20); size[which] < n;) { stream_a[n - 1] = (uint8_t)rnd(256); if (n - 1 == size[which]) break; --n; }
+        else if (kind == 2) { n = rnd(600); for (unsigned i = rnd(2) ? 0 : 5; i < n; ++i) stream_a[i] = (uint8_t)rnd(256); }
+        else for (unsigned k = 1 + rnd(kind < 7 ? 1 : 8); k--;) {
+            /* favour the header and the variable part */
+            unsigned at = rnd(3) || size[which] <= 608 ? rnd(n) : rnd(2) ? rnd(16) : 608 + rnd(n - 608);
+            stream_a[at] = rnd(3) ? (uint8_t)(stream_a[at] ^ (1U << rnd(8))) : (uint8_t)rnd(rnd(2) ? 4 : 256);
+        }
+        int ok = load_from(stream_a, n, which == 3 ? 512 : 0) == 0;
+        accepted += ok;
+        if (ok) {
+            if (!(r % 16)) audit();
+            if (!(r % 64)) { count = ncontrols = 0; memset(held, 0, sizeof held); ons = offs = 0; seq_start(); run(100); stop_clean(); }
+        } else if (!(r % 16)) {
+            unsigned e = save_to(stream_b, 4096);
+            CHECK(!memcmp(stream_b, stream_empty, e) && seq_free_events() == SEQ_EVENTS);
+        }
+    }
+    CHECK(accepted > rounds / 20 && accepted < rounds);
+    printf("corrupted streams: %u loads, %u accepted\n", rounds, accepted);
+}
+
+#ifdef SEQ_COUNT_OPS
+extern uint32_t seq_ops;
+static uint32_t worst(unsigned ticks, void (*each)(unsigned))
+{
+    uint32_t top = 0;
+    for (unsigned i = 0; i < ticks; ++i) {
+        if (each) each(i);
+        uint32_t before = seq_ops; tick1();
+        if (seq_ops - before > top) top = seq_ops - before;
+    }
+    return top;
+}
+static void rerecord(unsigned i) { for (unsigned t = 0; t < 16; ++t) seq_record_control(t, 1 + i % 2, i % 128); }
+static void crowd(void)
+{
+    /* Two full steps (16 notes, 64 locks) of as many tracks as the pool holds, the rest in notes. */
+    for (unsigned t = 0; t < 16; ++t) {
+        seq_set_length(t, 0, 2);
+        for (unsigned s = 0; s < 2 && t < 9; ++s) {
+            for (unsigned l = 0; l < 64; ++l) (void)seq_lock_set(t, 0, s, l % 40, 1, l / 40 + 1, 1);
+            for (unsigned n = 0; n < 16; ++n) {
+                unsigned id = seq_note_add(t, 0, s, 40 + n, 100, 2004);
+                if (id != SEQ_NIL) change(t, id, -10, 4, 50);
+            }
+        }
+    }
+}
+static void measure(void)
+{
+    reset(); crowd(); seq_start();
+    printf("work per tick (loop iterations): full steps %u", (unsigned)worst(400, NULL));
+    seq_select(0, 1); printf(", change queued %u", (unsigned)worst(400, NULL));
+    seq_stop(); reset(); crowd(); seq_start(); printf(", 16 controls recording %u", (unsigned)worst(400, rerecord));
+    seq_stop(); reset();
+    for (unsigned t = 0; t < 16; ++t) for (unsigned i = 0; i < 768; ++i) (void)seq_note_add(t, 0, i / 6, i % 6, 1, 1);
+    seq_set_change(SEQ_CHANGE_NOW); seq_select(0, 1); seq_start(); run(380); seq_select(0, 0);
+    printf(", full pool entered mid-bar %u", (unsigned)worst(10, NULL));
+    for (unsigned t = 0; t < 16; ++t) seq_set_length(t, 0, 128);
+    printf(", full pool re-walk after edits %u", (unsigned)worst(1, NULL));
+    printf("\n");
+    seq_stop();
+}
+#endif
+
+int main(int argc, char **argv)
+{
+    msgs = calloc(LOG_MAX, sizeof *msgs);
+    if (!msgs) return 2;
+    seq_set_out(&out);
+    test_gate_codes();
     test_defaults();
-    test_clock_and_order();
-    test_gate();
-    test_lengths();
-    test_retrigger();
-    test_stop_and_random();
-    test_chord();
-    test_track_defaults();
-    test_multitrack();
-    test_rates();
-    test_swing();
-    test_mute_instant();
-    test_mute_quantised();
-    test_shared_channel();
-    test_clock_ports();
-    test_random_tracks();
-    free(events);
+    test_timing();
+    test_editing();
+    test_swing_nudge();
+    test_ratchet();
+    test_voices();
+    test_transpose();
+    test_mute();
+    test_locks();
+    test_conditions();
+    test_record();
+    test_record_control();
+    test_erase();
+    test_change();
+    test_song();
+    test_beat_repeat();
+    test_copy_undo();
+    test_random();
+    test_stream();
+    test_corrupt(argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 200000);
+#ifdef SEQ_COUNT_OPS
+    measure();
+#endif
+    free(msgs);
     printf("seqadv engine: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

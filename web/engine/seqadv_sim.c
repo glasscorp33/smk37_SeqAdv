@@ -45,7 +45,7 @@ void fm1_web_seqadv_sent(unsigned port, const uint8_t *data, size_t bytes)
     if (port == 0 && bytes <= 3) { last_data = data; last_bytes = (uint8_t)bytes; memcpy(last_copy, data, bytes); }
     if (duplicate || router_depth || !bytes || bytes > 3 || !seqadv_active()) return;
     unsigned status = data[0], note = (status & 0xe0U) == 0x80U && bytes == 3;
-    unsigned controller = (status & 0xf0U) == 0xb0U && bytes == 3;   /* knob/fader CCs (M2) */
+    unsigned controller = ((status & 0xf0U) == 0xb0U || (status & 0xf0U) == 0xe0U) && bytes == 3;   /* CC and pitch bend */
     unsigned realtime = bytes == 1 && (status == 0xf8 || status == 0xfa || status == 0xfb || status == 0xfc);
     if (note && (flags & SOUND_INTERNAL)) (void)fm1_midi_post(data, bytes);
     if ((note || controller || realtime) && (flags & SOUND_FORWARD)) {
@@ -81,3 +81,6 @@ EXPORT("sim_seqadv_state") uint32_t sim_seqadv_state(void)
 {
     return flags | (seqadv_active() ? 4U : 0U) | out_dropped << 8;
 }
+/* Button lights by raw button number (0 KNOB BANK .. 17 SEQ REC). */
+uint32_t seqadv_leds(void);
+EXPORT("sim_seqadv_leds") uint32_t sim_seqadv_leds(void) { return seqadv_leds(); }
