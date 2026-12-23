@@ -140,6 +140,12 @@ jobs:
         run: ./tools/Build-Web.ps1 -LocalPreview
       - name: Headless check that the simulator boots into SeqAdv, plays MIDI and sound
         run: node tests/seqadv/sim_smoke.js build/web/simulator.wasm
+      - name: Editor protocol against the simulator
+        run: node tests/seqadv/sim_editor.js build/web/simulator.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smk37-editor
+          path: web/editor/index.html
       - uses: actions/upload-artifact@v4
         with:
           name: smk37-simulator

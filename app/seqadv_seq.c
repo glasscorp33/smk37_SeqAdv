@@ -63,7 +63,7 @@ uint32_t seq_ops;
  *            3 note: gate code 0..255; lock: 0
  *            4 note: bits 0..5 nudge + 32 (nudge -24..23), bits 6..7 ratchet - 1
  *              lock: tick offset 0..95
- *            5 note: condition 0..118 (SEQ_COND_*); lock: bit 0 REVERT
+ *            5 note: condition 0..117 (SEQ_COND_*); lock: bit 0 REVERT
  *         At most 16 notes per step, each pitch once; at most 64 locks per step,
  *         each (slot, offset) once. All records together hold at most 12288 events.
  * Nothing follows the last record.

@@ -50,8 +50,17 @@ static volatile unsigned request_length;
 static unsigned request_source, reply_length, reply_port, reply_pending;
 static uint32_t reply_started;
 
+/* SeqAdv editor protocol (F0 7D 'S' 'Q'), app/seqadv_remote.inc in screen.c.
+ * docs/seqadv/M3-editor-protocol.md. Independent of the sample check below. */
+void seqadv_remote_receive(const uint8_t *m, size_t n, unsigned port);
+void seqadv_remote_poll(void);
+
 void fm1_app_sysex(const uint8_t *m, size_t n)
 {
+    if (m && n >= 9 && m[1] == 0x7d && m[2] == 'S' && m[3] == 'Q') {
+        seqadv_remote_receive(m, n, fm1_midi_input_source());
+        return;
+    }
     if (!m || n < 10 || n > REQUEST_MAX || request_length || m[1] != 0x7d || m[2] != 'F' || m[3] != 'M' || m[4] != 2)
         return;
     request_source = fm1_midi_input_source();
@@ -66,6 +75,7 @@ static void put32(uint8_t *p, uint32_t value)
 
 void groove_transfer_poll(void)
 {
+    seqadv_remote_poll();
     uint32_t now = fm1_millis();
     if (reply_pending) {
         int r = fm1_midi_send_port(reply_port, reply, reply_length);

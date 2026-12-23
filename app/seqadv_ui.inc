@@ -116,7 +116,7 @@ static struct {
     int32_t count_ticks;
     /* saving */
     uint32_t touched, saved_revision, saved_check, dirty_since;
-    uint8_t store_ok, save_wanted, save_slot, saving, dirty;
+    uint8_t store_ok, store_held /* the editor is reading or writing */, save_wanted, save_slot, saving, dirty;
     /* big message: last control touched, or a notice */
     char toast_name[14], toast_value[14]; uint32_t toast_until; int16_t toast_bar;
     /* Lateness = send time - due time, in 24 MHz ticks (DIAG). */
@@ -425,7 +425,7 @@ static const struct store_flash sq_flash = {
 _Static_assert(sizeof(size_t) == sizeof(uint32_t), "flash callbacks");
 static void sq_save(unsigned slot)
 {
-    if (!sq.store_ok) { sq_toast("SAVE", "NO STORAGE", -1); return; }
+    if (!sq.store_ok) { sq_toast("SAVE", sq.store_held ? "EDITOR BUSY" : "NO STORAGE", -1); return; }
     sq.save_wanted = 1; sq.save_slot = (uint8_t)slot;
     if (sq_playing()) sq_toast("SAVE", "AFTER STOP", -1);
 }
