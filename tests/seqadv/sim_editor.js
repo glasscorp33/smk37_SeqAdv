@@ -151,6 +151,12 @@ function installerAnswers() {
   await link.write(OBJECT.PATTERN, 6, 5, SQ.encodePattern(bigPattern(16, 3)));
   const before = [await readPattern(0, 0), await readPattern(6, 5)];
   const original = await readInstrument(6);
+  for (const [key, channel, drum, base, cutoff, fader] of [['battalion', 1, true, 48, 74, 7], ['battdrum', 2, false, undefined, 74, 7], ['battpat', 12, true, 60, null, null]]) {
+    const t = SQ.TEMPLATES.find((e) => e.key === key), y = SQ.applyTemplate(SQ.decodeInstrument(original), key), z = SQ.decodeInstrument(SQ.encodeInstrument(y));
+    const used = z.controls.filter((k) => k.cc !== null).map((k) => k.cc);
+    check(z.name === t.set.name && z.channel === channel && z.usb && !z.din && z.drum === drum && (base === undefined || z.padBase === base) &&
+          z.controls[0].cc === cutoff && z.controls[32].cc === fader && new Set(used).size === used.length, `template ${key}: name, channel, USB only, every CC once`);
+  }
   const wanted = SQ.applyTemplate(SQ.decodeInstrument(original), 's1');
   Object.assign(wanted, { name: 'Bass 12chars', channel: 16, din: false, usb: true, ble: true, drum: true, follow: false, colour: 15, padBase: 127 });
   wanted.controls[0] = { label: 'MyCutoff', cc: 127, value: 3 };

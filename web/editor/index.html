@@ -406,6 +406,25 @@ const SQ = (() => {
       'LEVEL 1:21,LEVEL 2:22,LEVEL 3:23,LEVEL 4:24,LEVEL 5:25,LEVEL 6:26,LEVEL 7:27,LEVEL 8:28,' +
       'PAN 1:29,PAN 2:30,PAN 3:31,PAN 4:32,PAN 5:33,PAN 6:34,PAN 7:35,PAN 8:36,' +
       '-,-,-,-,-,-,-,-,VOLUME:13,DISTORT:16,COMPRESS:17,CHAOS:18' },
+    // Battalion: default CC map and MIDI input chapters of its manual (pages 46, 48-50, 88-90).
+    // `set` also fills in name, channel and outputs: Battalion gives every channel its own job.
+    { key: 'battalion', title: 'iPad: Battalion, whole kit', map: 0, drum: true, padBase: 48,
+      set: { name: 'BATTALION', channel: 1, din: false, usb: true, ble: false },
+      note: 'The bottom 8 pads and the lowest 8 keys play drums 1-8. The knobs move the Performance page. In Battalion, turn CC IN on (MIDI page). It listens on channel 1, so other tracks on channel 1 must not send to the iPad.', list:
+      'CUTOFF:74,RESO:71,DISTORT:17,VARIATN:18,ATTACK:73,HOLD:78,DECAY:75,CURVE:79,' +
+      'SYN PTCH:12,SYN P1:13,SYN P2:14,SYN P3:15,SYN P4:16,MACRO 1:1,MACRO 2:2,MOD DPTH:28,' +
+      'SMP PTCH:20,SMP P1:21,SMP P2:22,SMP P3:23,SMP P4:24,PERF 1:102,PERF 2:103,FLIP 1:110,' +
+      'STEPS:86,FILL:87,PATTERN:88,PROB:89,RATCHET:90,-,-,-,MASTER:7,MAXIMIZE:9,DEPTH:11,DENSITY:85' },
+    { key: 'battdrum', title: 'iPad: Battalion, one drum', map: 0, drum: false,
+      set: { name: 'BATT DRUM 1', channel: 2, din: false, usb: true, ble: false },
+      note: 'Plays one drum at different pitches; C4 is its normal pitch. Channel 2 is drum 1, channel 3 is drum 2, up to channel 9 for drum 8: change channel and name for the drum you want. In Battalion, turn CC IN on (MIDI page).', list:
+      'CUTOFF:74,RESO:71,DISTORT:17,VARIATN:18,ATTACK:73,DECAY:75,ENV2 ATK:76,ENV2 DEC:77,' +
+      'SYN PTCH:12,SYN P1:13,SYN P2:14,SYN P3:15,SYN P4:16,BLEND:27,MACRO 1:1,MACRO 2:2,' +
+      'SMP PTCH:20,SMP P1:21,SMP P2:22,SMP P3:23,SMP P4:24,START:25,END:26,-,' +
+      'MUTE:80,SOLO:81,-,-,-,-,-,-,GAIN:7,PAN:10,REV SEND:91,DLY SEND:93' },
+    { key: 'battpat', title: 'iPad: Battalion, pattern launcher', map: 3, drum: true, padBase: 60,
+      set: { name: 'BATT PATTERN', channel: 12, din: false, usb: true, ble: false },
+      note: 'The 16 pads start Battalion patterns 1-16, from the bottom left pad. Put one in a step to change pattern from your sequence. No knobs.' },
     { key: 'learn', title: 'iPad: apps with MIDI learn', map: 0, drum: false, note: 'For apps without fixed numbers (Model D, Animoog Z, AudioKit synths, Korg Gadget): teach the app once, the same numbers then work everywhere.', list:
       'CUTOFF:74,RESO:71,ATTACK:73,DECAY:75,RELEASE:72,PORTA:5,REV LVL:91,DLY LVL:92,' +
       'FREE 1:16,FREE 2:17,FREE 3:18,FREE 4:19,FREE 5:20,FREE 6:21,FREE 7:22,FREE 8:23,' +
@@ -417,7 +436,7 @@ const SQ = (() => {
   function applyTemplate(x, key) {
     const t = TEMPLATES.find((e) => e.key === key);
     if (!t) throw new SQError('Unknown template', 1);
-    return { ...x, template: t.map, drum: t.drum, padBase: t.padBase === undefined ? x.padBase : t.padBase,
+    return { ...x, ...t.set, template: t.map, drum: t.drum, padBase: t.padBase === undefined ? x.padBase : t.padBase,
              controls: (t.list ? map(t.list) : MAPS[t.map].controls).map((c, i) => ({ label: c.label, cc: c.cc, value: x.controls[i].value })) };
   }
 
@@ -734,7 +753,7 @@ function drawInstruments() {
   const template = el('select', { id: 'instTemplate', onchange: async () => {
     const t = SQ.TEMPLATES.find((e) => e.key === template.value);
     template.value = '';
-    if (!t || !await ask('Replace all knob and fader names and CC numbers of track ' + (app.track + 1) + ' with "' + t.title + '"?\n' + t.note, 'Load template')) return;
+    if (!t || !await ask('Replace all knob and fader names and CC numbers' + (t.set ? ', and the name, channel and outputs,' : '') + ' of track ' + (app.track + 1) + ' with "' + t.title + '"?\n' + t.note, 'Load template')) return;
     entry.data = SQ.applyTemplate(x, t.key); entry.note = t.note; entry.dirty = true;
     drawInstruments();
   } }, el('option', { value: '' }, 'Load template...'), ...SQ.TEMPLATES.map((t) => el('option', { value: t.key }, t.title)));
